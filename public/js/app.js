@@ -122,6 +122,7 @@ const els = {
 
   unfoundHeaderCount: $('unfoundHeaderCount'),
   btnManualPlace: $('btnManualPlace'),
+  btnEstimateAllUnfound: $('btnEstimateAllUnfound'),
   btnLightAllUnfound: $('btnLightAllUnfound'),
   btnLightCompare: $('btnLightCompare'),
   btnLightOff: $('btnLightOff'),
@@ -2023,6 +2024,93 @@ function armUnfoundForPlacement(led, cursorIdx = null) {
   }
 }
 
+/**
+ * Guess a camera position for a hidden LED by interpolating between nearest mapped neighbors.
+ */
+function estimatePositionForLed(physicalIndex) {
+  const found = getFoundLeds()
+    .filter((r) => r.x != null && r.y != null)
+    .sort((a, b) => a.physicalIndex - b.physicalIndex);
+
+  if (found.length === 0) {
+    return { x: 0.5, y: 0.5, method: 'center' };
+  }
+
+  let lower = null;
+  let upper = null;
+  for (const led of found) {
+    if (led.physicalIndex < physicalIndex) lower = led;
+    if (led.physicalIndex > physicalIndex && !upper) upper = led;
+  }
+
+  if (lower && upper && upper.physicalIndex !== lower.physicalIndex) {
+    const t =
+      (physicalIndex - lower.physicalIndex) / (upper.physicalIndex - lower.physicalIndex);
+    return {
+      x: lower.x + (upper.x - lower.x) * t,
+      y: lower.y + (upper.y - lower.y) * t,
+      method: 'neighbors',
+    };
+  }
+  if (lower) {
+    return { x: lower.x, y: Math.min(1, lower.y + 0.03), method: 'after' };
+  }
+  if (upper) {
+    return { x: upper.x, y: Math.max(0, upper.y - 0.03), method: 'before' };
+  }
+  return { x: found[0].x, y: found[0].y, method: 'nearest' };
+}
+
+function addUnfoundLedByEstimate(led, { refresh = true } = {}) {
+  if (!led || led.found) return false;
+  const est = estimatePositionForLed(led.physicalIndex);
+  led.found = true;
+  led.x = Math.max(0, Math.min(1, est.x));
+  led.y = Math.max(0, Math.min(1, est.y));
+  led.manual = true;
+  led.estimated = true;
+  led.peakDelta = led.peakDelta ?? 0;
+  led.snr = led.snr ?? 0;
+  if (refresh) {
+    updateNavBadge();
+    renderReviewTab();
+    if (state.currentScanId || getActiveSnapshotSrc()) {
+      saveCurrentScanSession({ quiet: true }).catch(() => {});
+    }
+  }
+  return true;
+}
+
+function estimateAllUnfoundToFound() {
+  const unfound = getUnfoundLeds();
+  if (unfound.length === 0) {
+    toast('No unfound LEDs left to estimate.', 'ok');
+    return;
+  }
+  let added = 0;
+  for (const led of unfound) {
+    if (addUnfoundLedByEstimate(led, { refresh: false })) added += 1;
+  }
+  updateNavBadge();
+  renderReviewTab();
+  if (state.currentScanId || getActiveSnapshotSrc()) {
+    saveCurrentScanSession({ quiet: true }).catch(() => {});
+  }
+  toast(
+    `Added ${added} LED(s) to Found via estimate. Use Move → Confirm → retap to fine-tune on the photo.`,
+    'ok',
+    5000
+  );
+}
+
+function startPlaceUnfoundLed(led, cursorIdx = null) {
+  if (!led) return;
+  if (cursorIdx != null) state.unfoundCursor = cursorIdx;
+  illuminateSingleLed(led, [255, 45, 45], true);
+  enterManualPlaceMode(led.physicalIndex);
+  els.activeUnfoundLabel.textContent = `Placing #${led.physicalIndex} — tap Camera View to add it to Found`;
+}
+
 function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
   const rec = state.scanResults.find((r) => r.physicalIndex === physicalIndex);
   if (!rec) return false;
@@ -2032,6 +2120,7 @@ function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
   rec.x = Math.max(0, Math.min(1, x));
   rec.y = Math.max(0, Math.min(1, y));
   rec.manual = true;
+  rec.estimated = false; // photo tap overrides estimate
   rec.peakDelta = rec.peakDelta ?? 0;
   rec.snr = rec.snr ?? 0;
 
@@ -2127,6 +2216,8 @@ function renderReviewTab() {
   els.foundHeaderCount.textContent = String(found.length);
   els.btnRescanUnfound.disabled = unfound.length === 0;
   els.btnLightAllUnfound.disabled = unfound.length === 0;
+  if (els.btnEstimateAllUnfound) els.btnEstimateAllUnfound.disabled = unfound.length === 0;
+  if (els.btnManualPlace) els.btnManualPlace.disabled = unfound.length === 0;
 
   renderUnfoundGrid(unfound);
   renderFoundList(found);
@@ -2138,38 +2229,52 @@ function renderUnfoundGrid(unfound) {
   els.unfoundLedGrid.innerHTML = '';
   if (unfound.length === 0) {
     els.unfoundLedGrid.innerHTML =
-      '<div class="empty-state" style="grid-column: 1 / -1;">Every scanned LED was detected (or manually placed)!</div>';
+      '<div class="empty-state">Every scanned LED is in Found / Mapped.</div>';
     els.unfoundStepperBar.hidden = true;
-    els.btnManualPlace.disabled = true;
     return;
   }
 
   els.unfoundStepperBar.hidden = false;
-  els.btnManualPlace.disabled = false;
   unfound.forEach((led, idx) => {
-    const btn = document.createElement('button');
+    const row = document.createElement('div');
     const armed = state.placePhysicalIndex === led.physicalIndex && state.manualPlaceMode;
-    btn.type = 'button';
-    btn.className = `led-chip${state.litPhysicalIndex === led.physicalIndex || armed ? ' lit' : ''}`;
-    btn.dataset.phys = String(led.physicalIndex);
-    btn.innerHTML = `<span>#${led.physicalIndex}</span><small>${state.manualPlaceMode ? 'tap → place' : `Δ${led.peakDelta ?? 0}`}</small>`;
-    btn.title = state.manualPlaceMode
-      ? `Arm LED #${led.physicalIndex} for manual placement on Camera View`
-      : `Illuminate physical LED #${led.physicalIndex} (Peak Δ: ${led.peakDelta ?? 0}). Use Place on Camera to map hidden LEDs.`;
-    btn.addEventListener('click', () => {
+    row.className = `unfound-row${state.litPhysicalIndex === led.physicalIndex || armed ? ' lit' : ''}`;
+    row.dataset.phys = String(led.physicalIndex);
+    row.innerHTML = `
+      <div class="unfound-row-main" title="Tap to illuminate LED #${led.physicalIndex} on WLED">
+        <strong>#${led.physicalIndex}</strong>
+        <small>${armed ? 'Armed — tap Camera View' : `Not in map · Δ${led.peakDelta ?? 0}`}</small>
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn btn-primary btn-xs" data-action="place" title="Tap photo to add this LED to Found">Place</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-action="estimate" title="Auto-add to Found between neighbor LEDs">Estimate</button>
+      </div>
+    `;
+    row.querySelector('.unfound-row-main').addEventListener('click', () => {
       state.unfoundCursor = idx;
       illuminateSingleLed(led, [255, 45, 45], true);
-      if (state.manualPlaceMode) {
-        armUnfoundForPlacement(led, idx);
-      }
+      if (state.manualPlaceMode) armUnfoundForPlacement(led, idx);
     });
-    els.unfoundLedGrid.appendChild(btn);
+    row.querySelector('[data-action="place"]').addEventListener('click', (e) => {
+      e.stopPropagation();
+      startPlaceUnfoundLed(led, idx);
+    });
+    row.querySelector('[data-action="estimate"]').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!addUnfoundLedByEstimate(led)) return;
+      toast(
+        `LED #${led.physicalIndex} added to Found (estimated). Use Move to fine-tune on the photo.`,
+        'ok',
+        4000
+      );
+    });
+    els.unfoundLedGrid.appendChild(row);
   });
 }
 
 function updateUnfoundSelectionUI() {
-  for (const chip of els.unfoundLedGrid.querySelectorAll('.led-chip')) {
-    chip.classList.toggle('lit', Number(chip.dataset.phys) === state.litPhysicalIndex);
+  for (const row of els.unfoundLedGrid.querySelectorAll('.unfound-row, .led-chip')) {
+    row.classList.toggle('lit', Number(row.dataset.phys) === state.litPhysicalIndex);
   }
   for (const row of els.foundLedList.querySelectorAll('.found-row')) {
     row.classList.toggle('lit', Number(row.dataset.phys) === state.litPhysicalIndex);
@@ -2201,9 +2306,11 @@ function renderFoundList(found) {
     row.dataset.phys = String(led.physicalIndex);
 
     const swatchColor = indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
-    const manualBadge = led.manual ? '<span class="manual-badge">Manual</span>' : '';
+    const manualBadge = led.manual
+      ? `<span class="manual-badge">${led.estimated ? 'Estimated' : 'Manual'}</span>`
+      : '';
     const metaBits = led.manual
-      ? `(${Math.round(led.x * 100)}%, ${Math.round(led.y * 100)}%) · manual`
+      ? `(${Math.round(led.x * 100)}%, ${Math.round(led.y * 100)}%) · ${led.estimated ? 'estimated' : 'manual'}`
       : `(${Math.round(led.x * 100)}%, ${Math.round(led.y * 100)}%) · Δ${led.peakDelta ?? 0}`;
     row.innerHTML = `
       <div class="found-row-main" title="Click to illuminate LED #${led.physicalIndex} on WLED">
@@ -2251,8 +2358,8 @@ function stepUnfound(delta) {
   const led = unfound[state.unfoundCursor];
   illuminateSingleLed(led, [255, 45, 45], true);
   if (state.manualPlaceMode) armUnfoundForPlacement(led, state.unfoundCursor);
-  const chip = els.unfoundLedGrid.querySelector(`[data-phys="${led.physicalIndex}"]`);
-  chip?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  const row = els.unfoundLedGrid.querySelector(`[data-phys="${led.physicalIndex}"]`);
+  row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 // Live 2D Wave Test on physical WLED using quantized 2D coordinates
@@ -3544,6 +3651,7 @@ els.btnCancelConfirmMove.addEventListener('click', () => {
   renderReviewCanvas();
   toast('Move cancelled.', 'info');
 });
+els.btnEstimateAllUnfound.addEventListener('click', estimateAllUnfoundToFound);
 els.btnLightAllUnfound.addEventListener('click', illuminateAllUnfound);
 els.btnLightCompare.addEventListener('click', illuminateCompareFoundVsUnfound);
 els.btnLightOff.addEventListener('click', turnAllReviewLedsOff);

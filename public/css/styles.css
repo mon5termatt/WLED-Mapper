@@ -1096,15 +1096,61 @@ input[type="range"] {
 }
 
 .led-chip-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
-  gap: 0.5rem;
-  max-height: 310px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 360px;
   overflow-y: auto;
   padding-right: 0.2rem;
   -webkit-overflow-scrolling: touch;
 }
 
+.unfound-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  min-height: 52px;
+}
+
+.unfound-row.lit {
+  border-color: var(--danger);
+  background: rgba(244, 63, 94, 0.14);
+  box-shadow: 0 0 12px rgba(244, 63, 94, 0.35);
+}
+
+.unfound-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+}
+
+.unfound-row-main strong {
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+}
+
+.unfound-row-main small {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.unfound-row .btn-group {
+  flex-shrink: 0;
+}
+
+.unfound-row .btn {
+  min-height: 40px;
+}
+
+/* legacy chip styles kept for any remaining chip uses */
 .led-chip {
   display: flex;
   flex-direction: column;

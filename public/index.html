@@ -391,12 +391,13 @@
                 <div class="card-header">
                   <div>
                     <h3>Not Found / Hidden LEDs (<span id="unfoundHeaderCount">0</span>)</h3>
-                    <p class="muted small">Omitted from <code>ledmap.json</code> until placed. Illuminate to verify, re-scan, or <strong>manually place</strong> occluded LEDs on the Camera View.</p>
+                    <p class="muted small"><strong>Place</strong> = tap the photo where it belongs (moves it into Found). <strong>Estimate</strong> = auto-add between neighbors, then Move to fine-tune.</p>
                   </div>
                 </div>
 
                 <div class="verify-toolbar">
-                  <button type="button" id="btnManualPlace" class="btn btn-primary btn-sm" title="Select an unfound LED, then tap the Camera View to place it">Place on Camera</button>
+                  <button type="button" id="btnManualPlace" class="btn btn-primary btn-sm" title="Start placing unfound LEDs on the Camera View photo">Place on Camera</button>
+                  <button type="button" id="btnEstimateAllUnfound" class="btn btn-secondary btn-sm" title="Add all unfound LEDs into Found using neighbor estimates">Estimate All → Found</button>
                   <button type="button" id="btnLightAllUnfound" class="btn btn-danger btn-sm">Light All Unfound</button>
                   <button type="button" id="btnLightCompare" class="btn btn-secondary btn-sm" title="Found LEDs Green, Unfound LEDs Red">Found vs Unfound</button>
                   <button type="button" id="btnLightOff" class="btn btn-ghost btn-sm">All Off</button>
@@ -442,7 +443,7 @@
                 <div class="card-header">
                   <div>
                     <h3>Found / Mapped LEDs (<span id="foundHeaderCount">0</span>)</h3>
-                    <p class="muted small">Tap to illuminate. Diamonds = manually placed. Use Move → Confirm → retap Camera View to reposition.</p>
+                    <p class="muted small">Includes camera detections + anything you Place/Estimate from Not Found. Diamonds = manual. Move → Confirm → retap to reposition.</p>
                   </div>
                   <select id="foundSortSelect" class="select-xs" aria-label="Sort found LEDs">
                     <option value="index">Sort: Index</option>
