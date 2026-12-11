@@ -40,6 +40,7 @@ const els = {
   discoveredDevicesList: $('discoveredDevicesList'),
   savedScansList: $('savedScansList'),
   btnMergeSelectedScans: $('btnMergeSelectedScans'),
+  mergeLayoutSelect: $('mergeLayoutSelect'),
   mergeHint: $('mergeHint'),
 
   // Scan view
@@ -127,6 +128,8 @@ const els = {
   reviewSideSelect: $('reviewSideSelect'),
   reviewSideCustomWrap: $('reviewSideCustomWrap'),
   reviewSideCustomInput: $('reviewSideCustomInput'),
+  scanFlipXCheckbox: $('scanFlipXCheckbox'),
+  scanFlipYCheckbox: $('scanFlipYCheckbox'),
   reviewScopeLabel: $('reviewScopeLabel'),
   snapshotStatusLabel: $('snapshotStatusLabel'),
 
@@ -728,12 +731,56 @@ function updateMergeSelectedButton() {
     els.savedScansList.querySelectorAll('input[data-merge-id]:checked')
   ).map((el) => el.getAttribute('data-merge-id'));
   els.btnMergeSelectedScans.disabled = selected.length < 2;
+  const layout = els.mergeLayoutSelect?.value || 'side-by-side';
   if (els.mergeHint) {
-    els.mergeHint.textContent =
-      selected.length < 2
-        ? 'Select 2+ scans from the same controller to combine left/right (or any segments).'
-        : `${selected.length} selected — merge builds one ledmap with absolute indices for both sides.`;
+    if (selected.length < 2) {
+      els.mergeHint.textContent =
+        'Select 2+ scans. Set Flip X/Y per row, then merge — Left|Right packs into a double-width map.';
+    } else if (layout === 'side-by-side') {
+      els.mergeHint.textContent = `${selected.length} selected · side-by-side → ~${selected.length}× width map`;
+    } else if (layout === 'stacked') {
+      els.mergeHint.textContent = `${selected.length} selected · stacked → ~${selected.length}× height map`;
+    } else {
+      els.mergeHint.textContent = `${selected.length} selected · overlay (same camera frame)`;
+    }
   }
+}
+
+function resolveMergePanelIndex(side, index, count) {
+  const s = String(side || '').toLowerCase();
+  if (s.includes('left') || s === 'output 1' || s.includes('driver')) return 0;
+  if (s.includes('right') || s === 'output 2' || s.includes('passenger')) return Math.max(1, count - 1);
+  if (s.includes('front')) return 0;
+  if (s.includes('rear') || s.includes('back')) return Math.max(1, count - 1);
+  return index;
+}
+
+/**
+ * Flip a scan's normalized coords, then pack into a left/right (or stacked) panel slot.
+ */
+function transformLedForMerge(led, { flipX, flipY, panelIndex, panelCount, layout }) {
+  const out = { ...led };
+  if (!led.found || led.x == null || led.y == null) return out;
+
+  let x = Number(led.x);
+  let y = Number(led.y);
+  if (flipX) x = 1 - x;
+  if (flipY) y = 1 - y;
+
+  const n = Math.max(1, panelCount);
+  const i = Math.max(0, Math.min(n - 1, panelIndex));
+  if (layout === 'side-by-side' && n > 1) {
+    x = (i + x) / n;
+  } else if (layout === 'stacked' && n > 1) {
+    y = (i + y) / n;
+  }
+
+  out.x = Math.max(0, Math.min(1, x));
+  out.y = Math.max(0, Math.min(1, y));
+  out.mergePanel = i;
+  out.mergeFlipX = Boolean(flipX);
+  out.mergeFlipY = Boolean(flipY);
+  return out;
 }
 
 function renderSavedScans() {
@@ -754,8 +801,10 @@ function renderSavedScans() {
     const side = scan.meta?.side || '';
     const sideBadge = side ? `<span class="badge badge-ok">${escapeHtml(side)}</span>` : '';
     const scope = scan.meta?.scopeLabel || (scan.meta?.scanAll ? 'All LEDs' : `Seg ${scan.meta?.segmentId ?? '?'}`);
+    const flipX = Boolean(scan.meta?.scanFlipX);
+    const flipY = Boolean(scan.meta?.scanFlipY);
     const row = document.createElement('div');
-    row.className = 'device-item';
+    row.className = 'device-item device-item-merge';
     row.innerHTML = `
       <label class="checkbox-row compact" style="margin:0;" title="Select for merge">
         <input type="checkbox" data-merge-id="${escapeHtml(scan.id)}">
@@ -763,6 +812,10 @@ function renderSavedScans() {
       <div class="device-meta">
         <div class="device-name">${escapeHtml(scan.mapName || scan.meta?.deviceName || 'Saved Scan')} ${sideBadge} ${photoBadge}</div>
         <div class="device-sub">${escapeHtml(scan.meta?.host || '')} · ${escapeHtml(scope)} · ${foundCnt}/${totalCnt} visible · ${escapeHtml(when)}</div>
+        <div class="merge-flip-row">
+          <label class="checkbox-row compact"><input type="checkbox" data-flip-x="${escapeHtml(scan.id)}" ${flipX ? 'checked' : ''}><span>Flip X</span></label>
+          <label class="checkbox-row compact"><input type="checkbox" data-flip-y="${escapeHtml(scan.id)}" ${flipY ? 'checked' : ''}><span>Flip Y</span></label>
+        </div>
       </div>
       <div class="btn-group">
         <button type="button" class="btn btn-primary btn-sm" data-action="load">Load</button>
@@ -782,8 +835,8 @@ function renderSavedScans() {
 }
 
 /**
- * Combine multiple segment/side scans into one session with absolute physical indices.
- * WLED can only activate one ledmap — dual outputs must live in a single merged map.
+ * Combine multiple segment/side scans into one session.
+ * Applies per-scan Flip X/Y, then packs panels side-by-side (double width) by default.
  */
 async function mergeSelectedScanSessions() {
   const ids = Array.from(els.savedScansList.querySelectorAll('input[data-merge-id]:checked')).map(
@@ -794,6 +847,7 @@ async function mergeSelectedScanSessions() {
     return;
   }
 
+  const layout = els.mergeLayoutSelect?.value || 'side-by-side';
   const fullScans = [];
   for (const id of ids) {
     try {
@@ -811,20 +865,38 @@ async function mergeSelectedScanSessions() {
     return;
   }
 
+  // Stable panel order: Left/Output1 first, Right/Output2 last, else checkbox order
+  const ordered = [...fullScans].sort((a, b) => {
+    const ia = resolveMergePanelIndex(a.meta?.side, ids.indexOf(a.id), fullScans.length);
+    const ib = resolveMergePanelIndex(b.meta?.side, ids.indexOf(b.id), fullScans.length);
+    return ia - ib || ids.indexOf(a.id) - ids.indexOf(b.id);
+  });
+  const panelCount = ordered.length;
+
   const byPhys = new Map();
   let totalLeds = 0;
   const sides = [];
   const scopeParts = [];
+  const panelMeta = [];
   let host = null;
   let deviceName = null;
-  let frameAspect = 1;
+  let baseAspect = 1;
   let snapshotDataUrl = null;
   let snapshotUrl = null;
 
-  for (const scan of fullScans) {
+  ordered.forEach((scan, panelIndex) => {
+    const flipX = Boolean(
+      els.savedScansList.querySelector(`input[data-flip-x="${scan.id}"]`)?.checked ??
+        scan.meta?.scanFlipX
+    );
+    const flipY = Boolean(
+      els.savedScansList.querySelector(`input[data-flip-y="${scan.id}"]`)?.checked ??
+        scan.meta?.scanFlipY
+    );
+
     host = host || scan.meta?.host || null;
     deviceName = deviceName || scan.meta?.deviceName || scan.mapName || null;
-    frameAspect = scan.meta?.frameAspect || frameAspect;
+    baseAspect = scan.meta?.frameAspect || baseAspect;
     totalLeds = Math.max(
       totalLeds,
       Number(scan.meta?.totalLeds) || 0,
@@ -832,25 +904,49 @@ async function mergeSelectedScanSessions() {
     );
     if (scan.meta?.side) sides.push(scan.meta.side);
     if (scan.meta?.scopeLabel) scopeParts.push(scan.meta.scopeLabel);
+    panelMeta.push({
+      id: scan.id,
+      side: scan.meta?.side || `Panel ${panelIndex + 1}`,
+      flipX,
+      flipY,
+      panelIndex,
+    });
     if (!snapshotUrl && !snapshotDataUrl) {
       snapshotUrl = scan.snapshotUrl || null;
       snapshotDataUrl = scan.snapshotDataUrl || null;
     }
+
     for (const r of scan.results || []) {
+      const transformed = transformLedForMerge(r, {
+        flipX,
+        flipY,
+        panelIndex,
+        panelCount,
+        layout,
+      });
       const prev = byPhys.get(r.physicalIndex);
       if (!prev) {
-        byPhys.set(r.physicalIndex, { ...r });
-      } else if (r.found && !prev.found) {
-        byPhys.set(r.physicalIndex, { ...r });
-      } else if (r.found && prev.found && (r.peakDelta || 0) > (prev.peakDelta || 0)) {
-        byPhys.set(r.physicalIndex, { ...r });
+        byPhys.set(r.physicalIndex, transformed);
+      } else if (transformed.found && !prev.found) {
+        byPhys.set(r.physicalIndex, transformed);
+      } else if (
+        transformed.found &&
+        prev.found &&
+        (transformed.peakDelta || 0) > (prev.peakDelta || 0)
+      ) {
+        byPhys.set(r.physicalIndex, transformed);
       }
     }
-  }
+  });
 
   const results = Array.from(byPhys.values()).sort((a, b) => a.physicalIndex - b.physicalIndex);
   const sideLabel = sides.length ? [...new Set(sides)].join('+') : 'Merged';
   const mapName = `${deviceName || 'WLED'} ${sideLabel}`.slice(0, 40);
+
+  // Side-by-side ≈ N× wider content; stacked ≈ N× taller
+  let frameAspect = baseAspect || 1;
+  if (layout === 'side-by-side' && panelCount > 1) frameAspect = baseAspect * panelCount;
+  else if (layout === 'stacked' && panelCount > 1) frameAspect = baseAspect / panelCount;
 
   state.currentScanId = null;
   state.scanResults = results;
@@ -867,25 +963,44 @@ async function mergeSelectedScanSessions() {
     scannedAt: new Date().toISOString(),
     side: sideLabel,
     mergedFrom: ids,
+    mergeLayout: layout,
+    mergePanels: panelMeta,
+    scanFlipX: false,
+    scanFlipY: false,
   };
   state.snapshotUrl = snapshotUrl;
   state.snapshotDataUrl = snapshotDataUrl || null;
   setSnapshotFromSource(getActiveSnapshotSrc());
   els.mapNameInput.value = mapName;
+  // Per-scan flips already baked into coords — reset whole-map flips
+  els.flipXCheckbox.checked = false;
+  els.flipYCheckbox.checked = false;
+  if (els.scanFlipXCheckbox) els.scanFlipXCheckbox.checked = false;
+  if (els.scanFlipYCheckbox) els.scanFlipYCheckbox.checked = false;
   applySideToSelect(els.reviewSideSelect, els.reviewSideCustomInput, els.reviewSideCustomWrap, sideLabel);
   if (els.reviewScopeLabel) {
-    els.reviewScopeLabel.textContent = state.scanMeta.scopeLabel;
+    els.reviewScopeLabel.textContent = `${state.scanMeta.scopeLabel} · ${layout}`;
   }
 
   autoFitGridDimensions();
+  if (layout === 'side-by-side' && panelCount > 1) {
+    const w = Number(els.gridWidthInput.value) || 16;
+    els.gridWidthInput.value = Math.min(256, Math.max(w, Math.round(w * panelCount)));
+    rebuildMapAndRender();
+  } else if (layout === 'stacked' && panelCount > 1) {
+    const h = Number(els.gridHeightInput.value) || 24;
+    els.gridHeightInput.value = Math.min(256, Math.max(h, Math.round(h * panelCount)));
+    rebuildMapAndRender();
+  }
+
   updateNavBadge();
   updateSnapshotStatusUI();
   switchTab('review');
-  setReviewPreviewMode(getActiveSnapshotSrc() ? 'snapshot' : 'matrix');
+  setReviewPreviewMode('matrix');
 
   const foundCnt = getFoundLeds().length;
   toast(
-    `Merged ${fullScans.length} scans → ${results.length} LEDs (${foundCnt} mapped). Save, then deploy one ledmap.json.`,
+    `Merged ${panelCount} scans (${layout}${layout === 'side-by-side' ? ', double-width' : ''}) → ${foundCnt} mapped LEDs.`,
     'ok',
     5500
   );
@@ -915,6 +1030,8 @@ async function loadScanSessionIntoState(scan) {
     els.reviewSideCustomWrap,
     full.meta?.side || ''
   );
+  if (els.scanFlipXCheckbox) els.scanFlipXCheckbox.checked = Boolean(full.meta?.scanFlipX);
+  if (els.scanFlipYCheckbox) els.scanFlipYCheckbox.checked = Boolean(full.meta?.scanFlipY);
   if (els.reviewScopeLabel) {
     els.reviewScopeLabel.textContent = full.meta?.scopeLabel || '';
   }
@@ -1592,6 +1709,8 @@ async function startScan(remoteCmd = null) {
       frameAspect: camera.frameAspect,
       scannedAt: new Date().toISOString(),
       side: side || '',
+      scanFlipX: Boolean(els.scanFlipXCheckbox?.checked),
+      scanFlipY: Boolean(els.scanFlipYCheckbox?.checked),
     };
     if (side) {
       els.mapNameInput.value = `${deviceName} ${side}`.slice(0, 38);
@@ -2570,6 +2689,12 @@ function renderReviewTab() {
     els.reviewSideCustomWrap,
     state.scanMeta?.side || ''
   );
+  if (els.scanFlipXCheckbox) {
+    els.scanFlipXCheckbox.checked = Boolean(state.scanMeta?.scanFlipX);
+  }
+  if (els.scanFlipYCheckbox) {
+    els.scanFlipYCheckbox.checked = Boolean(state.scanMeta?.scanFlipY);
+  }
 
   renderUnfoundGrid(unfound);
   renderFoundList(found);
@@ -3091,6 +3216,8 @@ async function saveCurrentScanSession({ quiet = false, auto = false } = {}) {
     const side = getSideLabelFromControls(els.reviewSideSelect, els.reviewSideCustomInput);
     if (!state.scanMeta) state.scanMeta = {};
     state.scanMeta.side = side || state.scanMeta.side || '';
+    state.scanMeta.scanFlipX = Boolean(els.scanFlipXCheckbox?.checked);
+    state.scanMeta.scanFlipY = Boolean(els.scanFlipYCheckbox?.checked);
 
     const payload = await api('/api/scans', {
       method: 'POST',
@@ -3953,6 +4080,15 @@ els.reviewSideCustomInput?.addEventListener('change', () => {
 });
 els.btnMergeSelectedScans?.addEventListener('click', () => {
   mergeSelectedScanSessions().catch((err) => toast(err.message, 'err'));
+});
+els.mergeLayoutSelect?.addEventListener('change', updateMergeSelectedButton);
+els.scanFlipXCheckbox?.addEventListener('change', () => {
+  if (!state.scanMeta) state.scanMeta = {};
+  state.scanMeta.scanFlipX = Boolean(els.scanFlipXCheckbox.checked);
+});
+els.scanFlipYCheckbox?.addEventListener('change', () => {
+  if (!state.scanMeta) state.scanMeta = {};
+  state.scanMeta.scanFlipY = Boolean(els.scanFlipYCheckbox.checked);
 });
 
 els.btnAimAllOn.addEventListener('click', () => runAimAll(true));

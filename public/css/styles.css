@@ -1197,6 +1197,17 @@ input[type="range"] {
   flex-shrink: 0;
 }
 
+.device-item-merge {
+  align-items: flex-start;
+}
+
+.merge-flip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  margin-top: 0.35rem;
+}
+
 .found-led-list {
   display: flex;
   flex-direction: column;

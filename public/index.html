@@ -119,7 +119,15 @@
           </div>
           <div class="verify-toolbar" id="savedScansMergeBar">
             <button type="button" id="btnMergeSelectedScans" class="btn btn-primary btn-sm" disabled>Merge Selected → One Map</button>
-            <span id="mergeHint" class="muted small">Select 2+ scans from the same controller to combine left/right (or any segments).</span>
+            <label class="field" style="margin:0; min-width: 180px;">
+              <span class="field-label">Merge layout</span>
+              <select id="mergeLayoutSelect">
+                <option value="side-by-side" selected>Side by side (double width)</option>
+                <option value="stacked">Stacked (double height)</option>
+                <option value="overlay">Overlay (same frame)</option>
+              </select>
+            </label>
+            <span id="mergeHint" class="muted small">Select 2+ scans. Set Flip X/Y per scan, then merge — Left|Right becomes a wider map.</span>
           </div>
           <div id="savedScansList" class="saved-scans-list">
             <div class="empty-state">No saved scans yet. Complete a scan and click Save to keep it here.</div>
@@ -422,8 +430,17 @@
                 <span class="field-label">Custom Side</span>
                 <input type="text" id="reviewSideCustomInput" maxlength="32" placeholder="Custom label">
               </label>
+              <label class="checkbox-row compact" style="align-self: end; padding-bottom: 0.45rem;" title="Stored with this scan for merge packing">
+                <input type="checkbox" id="scanFlipXCheckbox">
+                <span>Scan Flip X</span>
+              </label>
+              <label class="checkbox-row compact" style="align-self: end; padding-bottom: 0.45rem;" title="Stored with this scan for merge packing">
+                <input type="checkbox" id="scanFlipYCheckbox">
+                <span>Scan Flip Y</span>
+              </label>
               <span id="reviewScopeLabel" class="muted small mono" style="align-self: end; padding-bottom: 0.55rem;"></span>
             </div>
+            <p class="muted small" style="margin: 0.35rem 0 0;">Scan Flip X/Y orient this side before merge. Final map Flip X/Y (below) still mirror the whole combined grid.</p>
             <p id="snapshotStatusLabel" class="muted small" style="margin: 0.55rem 0 0;">No scan photo yet — run a scan to capture one for offline placement.</p>
           </div>
 
