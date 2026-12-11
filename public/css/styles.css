@@ -1409,10 +1409,38 @@ dialog.modal-dialog[open] {
 }
 
 /* Toasts */
+.git-debug-badge {
+  position: fixed;
+  right: max(0.65rem, env(safe-area-inset-right));
+  bottom: max(0.65rem, env(safe-area-inset-bottom));
+  z-index: 95;
+  max-width: min(70vw, 280px);
+  padding: 0.28rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(8, 12, 20, 0.82);
+  backdrop-filter: blur(8px);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git-debug-badge[hidden] {
+  display: none;
+}
+
 .toast-stack {
   position: fixed;
   right: 1rem;
-  bottom: 1rem;
+  bottom: 2.4rem;
   z-index: 90;
   display: flex;
   flex-direction: column;

@@ -4,6 +4,7 @@ import path from 'node:path';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DEVICES_FILE = path.join(DATA_DIR, 'devices.json');
 const SCANS_FILE = path.join(DATA_DIR, 'scans.json');
+const SCANS_DIR = path.join(DATA_DIR, 'scans');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 
 function ensureDataDir() {
@@ -76,33 +77,129 @@ export function removeWorkingDevice(id) {
   return list;
 }
 
+function getScanDir(scanId) {
+  return path.join(SCANS_DIR, sanitizeKey(scanId));
+}
+
+function getScanSnapshotPath(scanId) {
+  return path.join(getScanDir(scanId), 'snapshot.jpg');
+}
+
+/**
+ * Decodes a data URL / base64 JPEG and writes it under data/scans/<id>/snapshot.jpg.
+ * Returns true if a file was written.
+ */
+export function saveScanSnapshotFile(scanId, snapshotDataUrl) {
+  if (!scanId || !snapshotDataUrl || typeof snapshotDataUrl !== 'string') return false;
+  const match = snapshotDataUrl.match(/^data:image\/(?:jpeg|jpg|png|webp);base64,(.+)$/i);
+  const b64 = match ? match[1] : null;
+  if (!b64) return false;
+  try {
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length < 64) return false;
+    const filePath = getScanSnapshotPath(scanId);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, buf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getScanSnapshotAbsolutePath(scanId) {
+  const filePath = getScanSnapshotPath(scanId);
+  return fs.existsSync(filePath) ? filePath : null;
+}
+
+export function scanHasSnapshot(scanId) {
+  return Boolean(getScanSnapshotAbsolutePath(scanId));
+}
+
+function enrichScanRecord(scan) {
+  if (!scan?.id) return scan;
+  const hasFile = scanHasSnapshot(scan.id);
+  return {
+    ...scan,
+    hasSnapshot: hasFile || Boolean(scan.snapshotDataUrl),
+    snapshotUrl: hasFile ? `/api/scans/${encodeURIComponent(scan.id)}/snapshot` : null,
+    // Keep listing payloads small — full data URL stays out of list responses when a file exists
+    snapshotDataUrl: hasFile ? undefined : scan.snapshotDataUrl || undefined,
+  };
+}
+
 export function getSavedScans() {
-  return readJsonSafe(SCANS_FILE, []);
+  const scans = readJsonSafe(SCANS_FILE, []);
+  return scans.map(enrichScanRecord);
+}
+
+export function getSavedScanById(id) {
+  const scans = readJsonSafe(SCANS_FILE, []);
+  const scan = scans.find((s) => s.id === id);
+  if (!scan) return null;
+  const enriched = enrichScanRecord(scan);
+  // When loading one scan for editing, prefer file URL; fall back to embedded data URL
+  if (enriched.snapshotUrl) {
+    return { ...enriched, snapshotDataUrl: undefined };
+  }
+  return enriched;
 }
 
 export function saveScanSession(scan) {
-  const scans = getSavedScans();
-  const id = scan.id || `scan_${Date.now()}`;
+  ensureDataDir();
+  const scans = readJsonSafe(SCANS_FILE, []);
+  const id = sanitizeKey(scan.id || `scan_${Date.now()}`);
+  const snapshotDataUrl = scan.snapshotDataUrl || null;
+  const wroteSnapshot = saveScanSnapshotFile(id, snapshotDataUrl);
+
   const record = {
-    ...scan,
     id,
+    mapName: scan.mapName || 'WLED 2D Scan',
+    meta: scan.meta || null,
+    results: Array.isArray(scan.results) ? scan.results : [],
+    gridConfig: scan.gridConfig || null,
+    // Prefer on-disk JPEG; keep embedded data URL only if write failed (legacy / tiny)
+    snapshotDataUrl: wroteSnapshot ? undefined : snapshotDataUrl || undefined,
+    hasSnapshot: wroteSnapshot || Boolean(snapshotDataUrl),
     savedAt: new Date().toISOString(),
   };
+
   const idx = scans.findIndex((s) => s.id === id);
   if (idx >= 0) {
+    // Preserve previous embedded snapshot if this save had none and file also missing
+    if (!wroteSnapshot && !snapshotDataUrl && scans[idx].snapshotDataUrl) {
+      record.snapshotDataUrl = scans[idx].snapshotDataUrl;
+      record.hasSnapshot = true;
+    }
     scans[idx] = record;
   } else {
     scans.unshift(record);
   }
+
+  // Drop orphaned snapshot folders for trimmed scans
   const trimmed = scans.slice(0, 30);
+  const keep = new Set(trimmed.map((s) => s.id));
   writeJsonSafe(SCANS_FILE, trimmed);
-  return record;
+
+  if (fs.existsSync(SCANS_DIR)) {
+    for (const ent of fs.readdirSync(SCANS_DIR, { withFileTypes: true })) {
+      if (ent.isDirectory() && !keep.has(ent.name)) {
+        fs.rmSync(path.join(SCANS_DIR, ent.name), { recursive: true, force: true });
+      }
+    }
+  }
+
+  return enrichScanRecord(record);
 }
 
 export function deleteScanSession(id) {
-  const scans = getSavedScans().filter((s) => s.id !== id);
+  const safeId = sanitizeKey(id);
+  const scans = readJsonSafe(SCANS_FILE, []).filter((s) => s.id !== safeId);
   writeJsonSafe(SCANS_FILE, scans);
-  return scans;
+  const dir = getScanDir(safeId);
+  if (fs.existsSync(dir)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return scans.map(enrichScanRecord);
 }
 
 // ======================== WLED Settings Backups ========================

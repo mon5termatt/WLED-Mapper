@@ -26,6 +26,7 @@ const els = {
   btnOpenBackups: $('btnOpenBackups'),
   btnPhoneConnect: $('btnPhoneConnect'),
   toastStack: $('toastStack'),
+  gitDebugBadge: $('gitDebugBadge'),
 
   // Devices view
   manualAddForm: $('manualAddForm'),
@@ -114,8 +115,10 @@ const els = {
   revUnfoundCount: $('revUnfoundCount'),
   revCoveragePct: $('revCoveragePct'),
   btnSaveScan: $('btnSaveScan'),
+  btnDownloadSnapshot: $('btnDownloadSnapshot'),
   btnReviewBackups: $('btnReviewBackups'),
   btnReviewRestore: $('btnReviewRestore'),
+  snapshotStatusLabel: $('snapshotStatusLabel'),
 
   unfoundHeaderCount: $('unfoundHeaderCount'),
   btnManualPlace: $('btnManualPlace'),
@@ -245,7 +248,9 @@ const state = {
   scanMeta: null,       // { deviceName, host, scopeLabel, segmentId, scanAll, segStart, segLen, totalLeds, frameAspect, scannedAt }
   scanResults: [],      // Array<{ physicalIndex, relIdx, found, x, y, peakDelta, snr, noiseFloor, blobPixels }>
   snapshotDataUrl: null,
+  snapshotUrl: null, // /api/scans/<id>/snapshot when loaded from disk
   snapshotImage: null,
+  currentScanId: null,
 
   // Review & 2D Map state
   reviewPreviewMode: 'matrix', // 'matrix' | 'snapshot'
@@ -685,11 +690,14 @@ function renderSavedScans() {
     const foundCnt = (scan.results || []).filter((r) => r.found).length;
     const totalCnt = (scan.results || []).length;
     const when = scan.savedAt ? new Date(scan.savedAt).toLocaleString() : '';
+    const photoBadge = scan.hasSnapshot || scan.snapshotUrl
+      ? '<span class="badge badge-ok">Photo</span>'
+      : '<span class="badge badge-warn">No photo</span>';
     const row = document.createElement('div');
     row.className = 'device-item';
     row.innerHTML = `
       <div class="device-meta">
-        <div class="device-name">${escapeHtml(scan.mapName || scan.meta?.deviceName || 'Saved Scan')}</div>
+        <div class="device-name">${escapeHtml(scan.mapName || scan.meta?.deviceName || 'Saved Scan')} ${photoBadge}</div>
         <div class="device-sub">${escapeHtml(scan.meta?.host || '')} · ${foundCnt}/${totalCnt} visible · ${escapeHtml(when)}</div>
       </div>
       <div class="btn-group">
@@ -708,39 +716,50 @@ function renderSavedScans() {
 }
 
 async function loadScanSessionIntoState(scan) {
-  state.scanMeta = scan.meta || null;
-  state.scanResults = Array.isArray(scan.results) ? scan.results : [];
-  state.snapshotDataUrl = scan.snapshotDataUrl || null;
-  state.snapshotImage = null;
-  if (state.snapshotDataUrl) {
-    const img = new Image();
-    img.onload = () => {
-      state.snapshotImage = img;
-      renderReviewCanvas();
-    };
-    img.src = state.snapshotDataUrl;
+  let full = scan;
+  if (scan?.id) {
+    try {
+      const payload = await api(`/api/scans/${encodeURIComponent(scan.id)}`);
+      if (payload?.scan) full = payload.scan;
+    } catch {
+      // Fall back to list payload
+    }
   }
-  if (scan.gridConfig) {
-    els.mapNameInput.value = scan.gridConfig.name || scan.mapName || 'WLED 2D Map';
-    els.gridWidthInput.value = scan.gridConfig.width || 16;
-    els.gridHeightInput.value = scan.gridConfig.height || 24;
-    els.preserveAspectCheckbox.checked = scan.gridConfig.preserveAspect !== false;
-    els.flipXCheckbox.checked = Boolean(scan.gridConfig.flipX);
-    els.flipYCheckbox.checked = Boolean(scan.gridConfig.flipY);
+
+  state.currentScanId = full.id || null;
+  state.scanMeta = full.meta || null;
+  state.scanResults = Array.isArray(full.results) ? full.results : [];
+  state.snapshotUrl = full.snapshotUrl || null;
+  state.snapshotDataUrl = full.snapshotDataUrl || null;
+  setSnapshotFromSource(getActiveSnapshotSrc());
+
+  if (full.gridConfig) {
+    els.mapNameInput.value = full.gridConfig.name || full.mapName || 'WLED 2D Map';
+    els.gridWidthInput.value = full.gridConfig.width || 16;
+    els.gridHeightInput.value = full.gridConfig.height || 24;
+    els.preserveAspectCheckbox.checked = full.gridConfig.preserveAspect !== false;
+    els.flipXCheckbox.checked = Boolean(full.gridConfig.flipX);
+    els.flipYCheckbox.checked = Boolean(full.gridConfig.flipY);
   } else {
     autoFitGridDimensions();
   }
 
-  // Try connecting to the saved scan's WLED host if present
-  if (scan.meta?.host) {
-    const match = state.workingDevices.find((d) => d.host === scan.meta.host || d.ip === scan.meta.host);
+  // Offline placement does not require WLED; reconnect only when available
+  if (full.meta?.host) {
+    const match = state.workingDevices.find((d) => d.host === full.meta.host || d.ip === full.meta.host);
     if (match) {
       await selectWorkingDevice(match);
     }
   }
   updateNavBadge();
+  updateSnapshotStatusUI();
   switchTab('review');
-  toast(`Loaded scan (${getFoundLeds().length} visible / ${getUnfoundLeds().length} unfound).`, 'ok');
+  setReviewPreviewMode(getActiveSnapshotSrc() ? 'snapshot' : 'matrix');
+  const photoNote = getActiveSnapshotSrc() ? ' with photo' : '';
+  toast(
+    `Loaded scan (${getFoundLeds().length} visible / ${getUnfoundLeds().length} unfound)${photoNote}.`,
+    'ok'
+  );
 }
 
 // ======================== Camera & ROI ========================
@@ -767,6 +786,68 @@ function isControllingRemote() {
 
 function hasActiveCameraSource() {
   return camera.isRunning || isControllingRemote();
+}
+
+/**
+ * Captures a still from the local camera or the remote phone feed for offline placement.
+ */
+function captureScanSnapshotDataUrl(quality = 0.9) {
+  const local = camera.captureSnapshotDataUrl(quality);
+  if (local) return local;
+
+  const feed = els.remoteCameraFeed;
+  if (feed && !feed.hidden && feed.naturalWidth > 0) {
+    try {
+      const c = document.createElement('canvas');
+      c.width = feed.naturalWidth;
+      c.height = feed.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(feed, 0, 0);
+      return c.toDataURL('image/jpeg', quality);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function setSnapshotFromSource(src) {
+  state.snapshotImage = null;
+  if (!src) {
+    updateSnapshotStatusUI();
+    return;
+  }
+  const img = new Image();
+  img.onload = () => {
+    state.snapshotImage = img;
+    updateSnapshotStatusUI();
+    if (state.activeTab === 'review') renderReviewCanvas();
+  };
+  img.onerror = () => {
+    state.snapshotImage = null;
+    updateSnapshotStatusUI();
+  };
+  img.src = src;
+}
+
+function getActiveSnapshotSrc() {
+  return state.snapshotUrl || state.snapshotDataUrl || null;
+}
+
+function updateSnapshotStatusUI() {
+  const hasPhoto = Boolean(state.snapshotImage || getActiveSnapshotSrc());
+  if (els.btnDownloadSnapshot) {
+    els.btnDownloadSnapshot.hidden = !hasPhoto;
+  }
+  if (!els.snapshotStatusLabel) return;
+  if (hasPhoto) {
+    els.snapshotStatusLabel.textContent = state.snapshotUrl
+      ? 'Scan photo saved on server — load this session anytime to place LEDs offline on Camera View.'
+      : 'Scan photo captured — Save Session stores it for offline placement.';
+  } else {
+    els.snapshotStatusLabel.textContent =
+      'No scan photo yet — run a scan (with camera or remote phone) to capture one for offline placement.';
+  }
 }
 
 function getEffectiveFrameAspect() {
@@ -1379,15 +1460,13 @@ async function startScan(remoteCmd = null) {
 
     await sleep(450);
 
-    // Capture reference scene snapshot if we don't have one yet (or on full scan)
-    if (!isRescan || !state.snapshotDataUrl) {
-      state.snapshotDataUrl = camera.captureSnapshotDataUrl(0.75);
-      if (state.snapshotDataUrl) {
-        const img = new Image();
-        img.onload = () => {
-          state.snapshotImage = img;
-        };
-        img.src = state.snapshotDataUrl;
+    // Capture a high-quality still for offline / manual placement on Camera View
+    if (!isRescan || !getActiveSnapshotSrc()) {
+      const snap = captureScanSnapshotDataUrl(0.9);
+      if (snap) {
+        state.snapshotDataUrl = snap;
+        state.snapshotUrl = null;
+        setSnapshotFromSource(snap);
       }
     }
 
@@ -1575,6 +1654,17 @@ async function startScan(remoteCmd = null) {
       }
       updateNavBadge();
       toast(`Scan finished: ${foundCnt} LEDs mapped, ${unfoundCnt} not found.`, 'ok', 5000);
+
+      // Auto-persist results + photo so tablet/offline placement works without re-scanning
+      if (!getActiveSnapshotSrc()) {
+        const lateSnap = captureScanSnapshotDataUrl(0.9);
+        if (lateSnap) {
+          state.snapshotDataUrl = lateSnap;
+          state.snapshotUrl = null;
+          setSnapshotFromSource(lateSnap);
+        }
+      }
+      await saveCurrentScanSession({ quiet: true, auto: true });
     }
 
     if (state.remote.sharingAsCamera) {
@@ -1884,6 +1974,10 @@ function confirmPendingMove() {
 }
 
 function enterManualPlaceMode(physicalIndex = null) {
+  if (!getActiveSnapshotSrc() && !state.snapshotImage) {
+    toast('No scan photo available. Re-run a scan with the camera (or load a saved session that has a Photo badge).', 'warn', 5000);
+    return;
+  }
   stopWaveTest();
   clearPendingMove();
   state.manualPlaceMode = true;
@@ -1975,6 +2069,10 @@ function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
 
   updateNavBadge();
   renderReviewTab();
+  // Keep offline edits durable without requiring another Save click
+  if (state.currentScanId || getActiveSnapshotSrc()) {
+    saveCurrentScanSession({ quiet: true }).catch(() => {});
+  }
   return true;
 }
 
@@ -2033,6 +2131,7 @@ function renderReviewTab() {
   renderUnfoundGrid(unfound);
   renderFoundList(found);
   rebuildMapAndRender();
+  updateSnapshotStatusUI();
 }
 
 function renderUnfoundGrid(unfound) {
@@ -2513,12 +2612,19 @@ async function runResetTo1d(triggerBtn = null) {
   }
 }
 
-async function saveCurrentScanSession() {
-  if (state.scanResults.length === 0) return;
+async function saveCurrentScanSession({ quiet = false, auto = false } = {}) {
+  if (state.scanResults.length === 0) return null;
   try {
-    await api('/api/scans', {
+    // Refresh still from live camera if we somehow lost it
+    if (!state.snapshotDataUrl && !state.snapshotUrl) {
+      const snap = captureScanSnapshotDataUrl(0.9);
+      if (snap) state.snapshotDataUrl = snap;
+    }
+
+    const payload = await api('/api/scans', {
       method: 'POST',
       body: JSON.stringify({
+        id: state.currentScanId || undefined,
         mapName: els.mapNameInput.value.trim() || state.scanMeta?.deviceName || 'WLED 2D Scan',
         meta: state.scanMeta,
         results: state.scanResults,
@@ -2533,11 +2639,48 @@ async function saveCurrentScanSession() {
         },
       }),
     });
+
+    const saved = payload?.scan;
+    if (saved?.id) {
+      state.currentScanId = saved.id;
+      if (saved.snapshotUrl) {
+        state.snapshotUrl = saved.snapshotUrl;
+        // Prefer stable file URL over huge data URL after persist
+        setSnapshotFromSource(saved.snapshotUrl);
+      }
+    }
     await loadSavedScans();
-    toast('Scan session saved!', 'ok');
+    updateSnapshotStatusUI();
+    if (!quiet) {
+      toast(
+        saved?.hasSnapshot || saved?.snapshotUrl
+          ? 'Scan + photo saved for offline placement.'
+          : 'Scan session saved (no photo — re-scan with camera to capture one).',
+        saved?.hasSnapshot || saved?.snapshotUrl ? 'ok' : 'warn'
+      );
+    } else if (auto && (saved?.hasSnapshot || saved?.snapshotUrl)) {
+      toast('Auto-saved scan photo for offline mapping.', 'ok', 3200);
+    }
+    return saved;
   } catch (err) {
-    toast(`Could not save scan: ${err.message}`, 'err');
+    if (!quiet) toast(`Could not save scan: ${err.message}`, 'err');
+    return null;
   }
+}
+
+function downloadCurrentSnapshot() {
+  const src = getActiveSnapshotSrc();
+  if (!src) {
+    toast('No scan photo to download.', 'info');
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = src;
+  a.download = `${(els.mapNameInput.value || 'wled-scan').replace(/[^\w.-]+/g, '_')}-snapshot.jpg`;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 // ======================== Dialogs ========================
@@ -3374,7 +3517,8 @@ els.btnCancelRescanMode.addEventListener('click', () => {
 });
 
 // Review controls
-els.btnSaveScan.addEventListener('click', saveCurrentScanSession);
+els.btnSaveScan.addEventListener('click', () => saveCurrentScanSession());
+els.btnDownloadSnapshot.addEventListener('click', downloadCurrentSnapshot);
 els.btnReviewRestore.addEventListener('click', restoreWledNow);
 els.btnManualPlace.addEventListener('click', () => {
   if (state.manualPlaceMode) {
@@ -3555,8 +3699,26 @@ window.addEventListener('resize', () => {
 });
 
 // ======================== Boot ========================
+async function refreshGitDebugBadge() {
+  if (!els.gitDebugBadge) return;
+  try {
+    const info = await api('/api/server-info');
+    const git = info?.git;
+    if (!git?.label) {
+      els.gitDebugBadge.hidden = true;
+      return;
+    }
+    els.gitDebugBadge.hidden = false;
+    els.gitDebugBadge.textContent = git.label;
+    els.gitDebugBadge.title = `branch ${git.branch}\ncommit ${git.commit}${git.dirty ? '\n(working tree dirty)' : ''}`;
+  } catch {
+    els.gitDebugBadge.hidden = true;
+  }
+}
+
 async function init() {
   initRemoteController();
+  refreshGitDebugBadge();
   await Promise.all([loadWorkingDevices(), loadCachedDiscovery(), loadSavedScans()]);
   if (state.workingDevices.length > 0) {
     await selectWorkingDevice(state.workingDevices[0]);

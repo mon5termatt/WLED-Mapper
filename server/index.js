@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 
 import { getLanAddresses, getTlsCredentials } from './certs.js';
+import { getGitDebugInfo } from './gitInfo.js';
 import { RemoteHub } from './remoteHub.js';
 import {
   discoverWledDevices,
@@ -16,7 +17,9 @@ import {
   deleteDeviceBackup,
   deleteScanSession,
   getDeviceBackup,
+  getSavedScanById,
   getSavedScans,
+  getScanSnapshotAbsolutePath,
   getWorkingDevices,
   hasOriginalBackup,
   listDeviceBackups,
@@ -66,7 +69,8 @@ export function createApp() {
   const app = express();
   const remoteHub = new RemoteHub();
   app.locals.remoteHub = remoteHub;
-  app.use(express.json({ limit: '5mb' }));
+  // Scan sessions may include a JPEG data URL before it is written to disk
+  app.use(express.json({ limit: '25mb' }));
   app.use(express.static(PUBLIC_DIR));
 
   // Server & LAN info (helps user open HTTPS URL on phone camera)
@@ -78,6 +82,7 @@ export function createApp() {
       lanAddresses: lan,
       phoneUrls: lan.map((a) => `https://${a.address}:${HTTPS_PORT}`),
       localUrl: `http://localhost:${HTTP_PORT}`,
+      git: getGitDebugInfo(),
     });
   });
 
@@ -313,9 +318,25 @@ export function createApp() {
     }
   });
 
-  // Saved scan sessions
+  // Saved scan sessions (snapshot JPEGs live under data/scans/<id>/snapshot.jpg)
   app.get('/api/scans', (req, res) => {
     res.json({ scans: getSavedScans() });
+  });
+
+  app.get('/api/scans/:id', (req, res) => {
+    const scan = getSavedScanById(decodeURIComponent(req.params.id));
+    if (!scan) return res.status(404).json({ error: 'Scan not found' });
+    res.json({ scan });
+  });
+
+  app.get('/api/scans/:id/snapshot', (req, res) => {
+    const filePath = getScanSnapshotAbsolutePath(decodeURIComponent(req.params.id));
+    if (!filePath) return res.status(404).json({ error: 'No snapshot photo for this scan' });
+    res.set({
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'private, max-age=3600',
+    });
+    res.sendFile(filePath);
   });
 
   app.post('/api/scans', (req, res) => {

@@ -5,7 +5,11 @@
 #   docker compose -f docker-compose.host.yml up -d --build
 services:
   wled-mapper:
-    build: .
+    build:
+      context: .
+      args:
+        GIT_BRANCH: ${GIT_BRANCH:-unknown}
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     image: wled-mapper:latest
     container_name: wled-mapper
     network_mode: host
@@ -15,6 +19,8 @@ services:
     environment:
       PORT: "3000"
       HTTPS_PORT: "3443"
+      GIT_BRANCH: ${GIT_BRANCH:-unknown}
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
 
 volumes:

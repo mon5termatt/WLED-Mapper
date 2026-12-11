@@ -53,6 +53,9 @@
     <!-- Toast Notifications -->
     <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
+    <!-- Build / git debug (bottom-right) -->
+    <div id="gitDebugBadge" class="git-debug-badge" title="Git branch @ commit" hidden>…</div>
+
     <!-- Main Workspace -->
     <main class="main-content">
 
@@ -111,7 +114,7 @@
           <div class="card-header">
             <div>
               <h2>Saved Scan Sessions</h2>
-              <p class="muted">Reload a previous scan to adjust the 2D grid, verify unfound LEDs, or re-upload <code>ledmap.json</code>.</p>
+              <p class="muted">Reload a previous scan (with its saved photo) to manually place hidden LEDs offline, tweak the 2D grid, or re-upload <code>ledmap.json</code>.</p>
             </div>
           </div>
           <div id="savedScansList" class="saved-scans-list">
@@ -373,9 +376,11 @@
 
             <div class="btn-group wrap">
               <button type="button" id="btnSaveScan" class="btn btn-secondary btn-sm">Save Session</button>
+              <button type="button" id="btnDownloadSnapshot" class="btn btn-secondary btn-sm" hidden>Download Photo</button>
               <button type="button" id="btnReviewBackups" class="btn btn-secondary btn-sm">Backups &amp; Revert</button>
               <button type="button" id="btnReviewRestore" class="btn btn-ghost btn-sm">Restore State</button>
             </div>
+            <p id="snapshotStatusLabel" class="muted small" style="margin: 0.55rem 0 0;">No scan photo yet — run a scan to capture one for offline placement.</p>
           </div>
 
           <div class="review-layout">
