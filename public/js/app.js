@@ -2,7 +2,9 @@ import { CameraManager } from './camera.js';
 import { detectLedInFrame } from './detector.js';
 import { buildWledLedMap, suggestGridDimensions } from './mapper.js';
 import {
+  clientToNormalizedSnapshot,
   hitTestMatrixCell,
+  hitTestSnapshotLed,
   indexToHsl,
   renderCameraOverlay,
   renderMatrixPreview,
@@ -106,6 +108,7 @@ const els = {
   reviewEmptyState: $('reviewEmptyState'),
   btnJumpToScan: $('btnJumpToScan'),
   reviewWorkspace: $('reviewWorkspace'),
+  reviewLayout: document.querySelector('#view-review .review-layout'),
   revTotalScanned: $('revTotalScanned'),
   revFoundCount: $('revFoundCount'),
   revUnfoundCount: $('revUnfoundCount'),
@@ -115,16 +118,26 @@ const els = {
   btnReviewRestore: $('btnReviewRestore'),
 
   unfoundHeaderCount: $('unfoundHeaderCount'),
+  btnManualPlace: $('btnManualPlace'),
   btnLightAllUnfound: $('btnLightAllUnfound'),
   btnLightCompare: $('btnLightCompare'),
   btnLightOff: $('btnLightOff'),
   btnRescanUnfound: $('btnRescanUnfound'),
+  manualPlaceBanner: $('manualPlaceBanner'),
+  manualPlaceHint: $('manualPlaceHint'),
+  btnCancelManualPlace: $('btnCancelManualPlace'),
+  confirmMoveBanner: $('confirmMoveBanner'),
+  confirmMoveTitle: $('confirmMoveTitle'),
+  confirmMoveHint: $('confirmMoveHint'),
+  btnConfirmMove: $('btnConfirmMove'),
+  btnCancelConfirmMove: $('btnCancelConfirmMove'),
   unfoundStepperBar: $('unfoundStepperBar'),
   btnPrevUnfound: $('btnPrevUnfound'),
   btnNextUnfound: $('btnNextUnfound'),
   activeUnfoundLabel: $('activeUnfoundLabel'),
   blinkSelectedCheckbox: $('blinkSelectedCheckbox'),
   unfoundLedGrid: $('unfoundLedGrid'),
+  previewStage: document.querySelector('#view-review .preview-stage'),
 
   foundHeaderCount: $('foundHeaderCount'),
   foundSortSelect: $('foundSortSelect'),
@@ -243,6 +256,13 @@ const state = {
   waveRunning: false,
   waveLiveColors: null,
   builtMap: null,
+
+  // Manual place on Camera View for occluded / repositioned LEDs
+  manualPlaceMode: false,
+  placePhysicalIndex: null, // LED currently armed for click-to-place
+  placeCursorNorm: null,
+  // First tap selects a mapped LED; Confirm is required before the next tap moves it
+  pendingMovePhysicalIndex: null,
 };
 
 // ======================== Helpers ========================
@@ -1779,10 +1799,190 @@ function rebuildMapAndRender() {
   renderReviewCanvas();
 }
 
+function setReviewPreviewMode(mode) {
+  state.reviewPreviewMode = mode === 'snapshot' ? 'snapshot' : 'matrix';
+  els.btnShowMatrix.classList.toggle('active', state.reviewPreviewMode === 'matrix');
+  els.btnShowSnapshot.classList.toggle('active', state.reviewPreviewMode === 'snapshot');
+  renderReviewCanvas();
+}
+
+function isCoarsePointer() {
+  return window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(hover: none)').matches;
+}
+
+function snapshotHitRadiusPx() {
+  return isCoarsePointer() ? 28 : 14;
+}
+
+function updateConfirmMoveBanner() {
+  if (!els.confirmMoveBanner) return;
+  const pending = state.pendingMovePhysicalIndex;
+  els.confirmMoveBanner.hidden = pending == null;
+  if (pending == null) return;
+  els.confirmMoveTitle.textContent = `Move LED #${pending}?`;
+  els.confirmMoveHint.textContent =
+    'Confirm this is the right LED, then tap the Camera View for its new position.';
+}
+
+function updateManualPlaceBanner() {
+  if (!els.manualPlaceBanner) return;
+  const active = state.manualPlaceMode;
+  els.manualPlaceBanner.hidden = !active;
+  els.reviewWorkspace?.classList.toggle('place-layout', active);
+  document.body.classList.toggle('placing-leds', active || state.pendingMovePhysicalIndex != null);
+  els.previewStage?.classList.toggle('place-mode', active && state.reviewPreviewMode === 'snapshot');
+  if (els.btnManualPlace) {
+    els.btnManualPlace.classList.toggle('active', active);
+    els.btnManualPlace.textContent = active ? 'Placing…' : 'Place on Camera';
+  }
+  if (!active) {
+    els.manualPlaceHint.textContent =
+      'Select an unfound LED, then tap the Camera View where it should sit.';
+    return;
+  }
+  if (state.placePhysicalIndex != null) {
+    els.manualPlaceHint.textContent = `LED #${state.placePhysicalIndex} confirmed — tap Camera View for the new spot.`;
+  } else {
+    els.manualPlaceHint.textContent =
+      'Select an unfound LED chip (or Prev/Next), then tap the Camera View to place it.';
+  }
+}
+
+function clearPendingMove() {
+  state.pendingMovePhysicalIndex = null;
+  updateConfirmMoveBanner();
+}
+
+function requestMoveConfirm(physicalIndex) {
+  if (physicalIndex == null) return;
+  // Starting a confirm cancels any in-progress place/drag so the wrong LED can't move
+  if (state.manualPlaceMode) {
+    state.manualPlaceMode = false;
+    state.placePhysicalIndex = null;
+    state.placeCursorNorm = null;
+  }
+  state.pendingMovePhysicalIndex = physicalIndex;
+  state.litPhysicalIndex = physicalIndex;
+  setReviewPreviewMode('snapshot');
+  updateConfirmMoveBanner();
+  updateManualPlaceBanner();
+  updateUnfoundSelectionUI();
+  renderReviewCanvas();
+
+  const rec = state.scanResults.find((r) => r.physicalIndex === physicalIndex);
+  if (rec) illuminateSingleLed(rec, [56, 189, 248], false);
+  toast(`LED #${physicalIndex} selected — tap Confirm Move, then tap the new spot.`, 'info', 4000);
+}
+
+function confirmPendingMove() {
+  const idx = state.pendingMovePhysicalIndex;
+  if (idx == null) return;
+  clearPendingMove();
+  enterManualPlaceMode(idx);
+  els.activeUnfoundLabel.textContent = `LED #${idx} confirmed — tap Camera View to reposition`;
+  toast(`Confirmed LED #${idx}. Tap the Camera View to place it.`, 'ok', 3200);
+}
+
+function enterManualPlaceMode(physicalIndex = null) {
+  stopWaveTest();
+  clearPendingMove();
+  state.manualPlaceMode = true;
+  if (physicalIndex != null) {
+    state.placePhysicalIndex = physicalIndex;
+    state.litPhysicalIndex = physicalIndex;
+  } else if (state.placePhysicalIndex == null && state.litPhysicalIndex != null) {
+    const stillUnfound = getUnfoundLeds().some((u) => u.physicalIndex === state.litPhysicalIndex);
+    if (stillUnfound) state.placePhysicalIndex = state.litPhysicalIndex;
+  }
+  setReviewPreviewMode('snapshot');
+  updateManualPlaceBanner();
+  updateUnfoundSelectionUI();
+  renderReviewCanvas();
+  requestAnimationFrame(() => {
+    els.previewStage?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
+  if (state.placePhysicalIndex != null) {
+    toast(`Tap the camera view to place LED #${state.placePhysicalIndex}.`, 'info', 3500);
+  } else {
+    toast('Select an unfound LED, then tap where it belongs on the camera view.', 'info', 4000);
+  }
+}
+
+function exitManualPlaceMode({ silent = false } = {}) {
+  state.manualPlaceMode = false;
+  state.placePhysicalIndex = null;
+  state.placeCursorNorm = null;
+  clearPendingMove();
+  updateManualPlaceBanner();
+  renderReviewCanvas();
+  if (!silent) toast('Manual place mode cancelled.', 'info');
+}
+
+function armUnfoundForPlacement(led, cursorIdx = null) {
+  if (!led) return;
+  if (cursorIdx != null) state.unfoundCursor = cursorIdx;
+  state.placePhysicalIndex = led.physicalIndex;
+  if (state.manualPlaceMode) {
+    setReviewPreviewMode('snapshot');
+    updateManualPlaceBanner();
+    els.activeUnfoundLabel.textContent = `Place LED #${led.physicalIndex} — tap Camera View`;
+  }
+}
+
+function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
+  const rec = state.scanResults.find((r) => r.physicalIndex === physicalIndex);
+  if (!rec) return false;
+
+  const wasUnfound = !rec.found;
+  rec.found = true;
+  rec.x = Math.max(0, Math.min(1, x));
+  rec.y = Math.max(0, Math.min(1, y));
+  rec.manual = true;
+  rec.peakDelta = rec.peakDelta ?? 0;
+  rec.snr = rec.snr ?? 0;
+
+  state.litPhysicalIndex = physicalIndex;
+  state.placeCursorNorm = null;
+  clearPendingMove();
+
+  if (advance && state.manualPlaceMode && wasUnfound) {
+    const nextUnfound = getUnfoundLeds();
+    if (nextUnfound.length > 0) {
+      const next = nextUnfound[0];
+      state.placePhysicalIndex = next.physicalIndex;
+      state.unfoundCursor = 0;
+      illuminateSingleLed(next, [255, 45, 45], true);
+      updateManualPlaceBanner();
+      requestAnimationFrame(() => {
+        els.unfoundLedGrid
+          ?.querySelector(`[data-phys="${next.physicalIndex}"]`)
+          ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      });
+      toast(`Placed LED #${physicalIndex}. Next: #${next.physicalIndex}`, 'ok', 2800);
+    } else {
+      state.placePhysicalIndex = null;
+      state.manualPlaceMode = false;
+      updateManualPlaceBanner();
+      toast(`Placed LED #${physicalIndex}. All LEDs mapped!`, 'ok', 3500);
+    }
+  } else {
+    if (state.manualPlaceMode) {
+      state.placePhysicalIndex = physicalIndex;
+      updateManualPlaceBanner();
+    }
+    toast(`Placed LED #${physicalIndex} at camera position.`, 'ok', 2200);
+  }
+
+  updateNavBadge();
+  renderReviewTab();
+  return true;
+}
+
 function renderReviewCanvas() {
   if (state.reviewPreviewMode === 'matrix') {
     els.matrixCanvas.hidden = false;
     els.snapshotCanvas.hidden = true;
+    els.previewStage?.classList.remove('place-mode');
     if (state.builtMap) {
       renderMatrixPreview(els.matrixCanvas, state.builtMap, {
         totalLeds: state.scanMeta?.totalLeds || state.scanResults.length,
@@ -1793,12 +1993,18 @@ function renderReviewCanvas() {
   } else {
     els.matrixCanvas.hidden = true;
     els.snapshotCanvas.hidden = false;
+    els.previewStage?.classList.toggle('place-mode', state.manualPlaceMode);
     renderReviewSnapshot(
       els.snapshotCanvas,
       state.snapshotImage,
       getFoundLeds(),
       state.scanMeta?.totalLeds || state.scanResults.length,
-      state.litPhysicalIndex
+      state.litPhysicalIndex,
+      {
+        placeMode: state.manualPlaceMode,
+        placePhysicalIndex: state.placePhysicalIndex,
+        cursorNorm: state.placeCursorNorm,
+      }
     );
   }
 }
@@ -1832,22 +2038,31 @@ function renderReviewTab() {
 function renderUnfoundGrid(unfound) {
   els.unfoundLedGrid.innerHTML = '';
   if (unfound.length === 0) {
-    els.unfoundLedGrid.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">Every scanned LED was detected!</div>';
+    els.unfoundLedGrid.innerHTML =
+      '<div class="empty-state" style="grid-column: 1 / -1;">Every scanned LED was detected (or manually placed)!</div>';
     els.unfoundStepperBar.hidden = true;
+    els.btnManualPlace.disabled = true;
     return;
   }
 
   els.unfoundStepperBar.hidden = false;
+  els.btnManualPlace.disabled = false;
   unfound.forEach((led, idx) => {
     const btn = document.createElement('button');
+    const armed = state.placePhysicalIndex === led.physicalIndex && state.manualPlaceMode;
     btn.type = 'button';
-    btn.className = `led-chip${state.litPhysicalIndex === led.physicalIndex ? ' lit' : ''}`;
+    btn.className = `led-chip${state.litPhysicalIndex === led.physicalIndex || armed ? ' lit' : ''}`;
     btn.dataset.phys = String(led.physicalIndex);
-    btn.innerHTML = `<span>#${led.physicalIndex}</span><small>Δ${led.peakDelta ?? 0}</small>`;
-    btn.title = `Illuminate physical LED #${led.physicalIndex} (Peak Δ: ${led.peakDelta ?? 0})`;
+    btn.innerHTML = `<span>#${led.physicalIndex}</span><small>${state.manualPlaceMode ? 'tap → place' : `Δ${led.peakDelta ?? 0}`}</small>`;
+    btn.title = state.manualPlaceMode
+      ? `Arm LED #${led.physicalIndex} for manual placement on Camera View`
+      : `Illuminate physical LED #${led.physicalIndex} (Peak Δ: ${led.peakDelta ?? 0}). Use Place on Camera to map hidden LEDs.`;
     btn.addEventListener('click', () => {
       state.unfoundCursor = idx;
       illuminateSingleLed(led, [255, 45, 45], true);
+      if (state.manualPlaceMode) {
+        armUnfoundForPlacement(led, idx);
+      }
     });
     els.unfoundLedGrid.appendChild(btn);
   });
@@ -1887,22 +2102,35 @@ function renderFoundList(found) {
     row.dataset.phys = String(led.physicalIndex);
 
     const swatchColor = indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
+    const manualBadge = led.manual ? '<span class="manual-badge">Manual</span>' : '';
+    const metaBits = led.manual
+      ? `(${Math.round(led.x * 100)}%, ${Math.round(led.y * 100)}%) · manual`
+      : `(${Math.round(led.x * 100)}%, ${Math.round(led.y * 100)}%) · Δ${led.peakDelta ?? 0}`;
     row.innerHTML = `
       <div class="found-row-main" title="Click to illuminate LED #${led.physicalIndex} on WLED">
         <span class="color-swatch" style="background:${swatchColor}"></span>
-        <strong class="mono">#${led.physicalIndex}</strong>
-        <span class="muted mono small">(${Math.round(led.x * 100)}%, ${Math.round(led.y * 100)}%) · Δ${led.peakDelta ?? 0}</span>
+        <strong class="mono">#${led.physicalIndex}</strong>${manualBadge}
+        <span class="muted mono small">${metaBits}</span>
       </div>
-      <button type="button" class="btn btn-ghost btn-xs" data-action="exclude" title="Exclude false detection from ledmap.json">Exclude</button>
+      <div class="btn-group">
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reposition" title="Ask to confirm, then retap Camera View">Move</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="exclude" title="Exclude from ledmap.json">Exclude</button>
+      </div>
     `;
 
     row.querySelector('.found-row-main').addEventListener('click', () => {
       illuminateSingleLed(led, [0, 255, 136], false);
     });
+    row.querySelector('[data-action="reposition"]').addEventListener('click', () => {
+      requestMoveConfirm(led.physicalIndex);
+    });
     row.querySelector('[data-action="exclude"]').addEventListener('click', () => {
       led.found = false;
       led.x = null;
       led.y = null;
+      led.manual = false;
+      if (state.placePhysicalIndex === led.physicalIndex) state.placePhysicalIndex = null;
+      if (state.pendingMovePhysicalIndex === led.physicalIndex) clearPendingMove();
       updateNavBadge();
       renderReviewTab();
       toast(`Moved LED #${led.physicalIndex} to Not Found (excluded from ledmap.json).`, 'info');
@@ -1923,6 +2151,7 @@ function stepUnfound(delta) {
   }
   const led = unfound[state.unfoundCursor];
   illuminateSingleLed(led, [255, 45, 45], true);
+  if (state.manualPlaceMode) armUnfoundForPlacement(led, state.unfoundCursor);
   const chip = els.unfoundLedGrid.querySelector(`[data-phys="${led.physicalIndex}"]`);
   chip?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -3147,6 +3376,30 @@ els.btnCancelRescanMode.addEventListener('click', () => {
 // Review controls
 els.btnSaveScan.addEventListener('click', saveCurrentScanSession);
 els.btnReviewRestore.addEventListener('click', restoreWledNow);
+els.btnManualPlace.addEventListener('click', () => {
+  if (state.manualPlaceMode) {
+    exitManualPlaceMode();
+    return;
+  }
+  const unfound = getUnfoundLeds();
+  if (unfound.length === 0) {
+    toast('No unfound LEDs left to place.', 'ok');
+    return;
+  }
+  let seed = unfound.find((u) => u.physicalIndex === state.litPhysicalIndex) || unfound[0];
+  const seedIdx = unfound.findIndex((u) => u.physicalIndex === seed.physicalIndex);
+  state.unfoundCursor = seedIdx;
+  enterManualPlaceMode(seed.physicalIndex);
+  illuminateSingleLed(seed, [255, 45, 45], true);
+});
+els.btnCancelManualPlace.addEventListener('click', () => exitManualPlaceMode());
+els.btnConfirmMove.addEventListener('click', confirmPendingMove);
+els.btnCancelConfirmMove.addEventListener('click', () => {
+  clearPendingMove();
+  updateManualPlaceBanner();
+  renderReviewCanvas();
+  toast('Move cancelled.', 'info');
+});
 els.btnLightAllUnfound.addEventListener('click', illuminateAllUnfound);
 els.btnLightCompare.addEventListener('click', illuminateCompareFoundVsUnfound);
 els.btnLightOff.addEventListener('click', turnAllReviewLedsOff);
@@ -3159,24 +3412,15 @@ els.btnRescanUnfound.addEventListener('click', () => {
   if (unfound.length === 0) return;
   stopBlink();
   stopWaveTest();
+  if (state.manualPlaceMode) exitManualPlaceMode({ silent: true });
   state.rescanQueue = unfound.map((u) => ({ physicalIndex: u.physicalIndex, relIdx: u.relIdx }));
   updateRescanBannerUI();
   switchTab('scan');
   toast(`Queued ${unfound.length} unfound LEDs for re-scan. Lower threshold or raise brightness if needed.`, 'info', 4500);
 });
 
-els.btnShowMatrix.addEventListener('click', () => {
-  state.reviewPreviewMode = 'matrix';
-  els.btnShowMatrix.classList.add('active');
-  els.btnShowSnapshot.classList.remove('active');
-  renderReviewCanvas();
-});
-els.btnShowSnapshot.addEventListener('click', () => {
-  state.reviewPreviewMode = 'snapshot';
-  els.btnShowSnapshot.classList.add('active');
-  els.btnShowMatrix.classList.remove('active');
-  renderReviewCanvas();
-});
+els.btnShowMatrix.addEventListener('click', () => setReviewPreviewMode('matrix'));
+els.btnShowSnapshot.addEventListener('click', () => setReviewPreviewMode('snapshot'));
 
 // Matrix interactive hover & click-to-illuminate
 els.matrixCanvas.addEventListener('pointermove', (e) => {
@@ -3197,6 +3441,88 @@ els.matrixCanvas.addEventListener('click', (e) => {
   const rec = state.scanResults.find((r) => r.physicalIndex === hit.physicalIndex);
   if (rec) {
     illuminateSingleLed(rec, [56, 189, 248], false);
+  }
+});
+
+// Camera View: place only after an LED is armed (unfound chip or Confirm Move)
+els.snapshotCanvas.addEventListener('pointermove', (e) => {
+  if (state.reviewPreviewMode !== 'snapshot') return;
+  if (!state.manualPlaceMode) return;
+  state.placeCursorNorm = clientToNormalizedSnapshot(
+    els.snapshotCanvas,
+    e.clientX,
+    e.clientY,
+    state.snapshotImage
+  );
+  renderReviewCanvas();
+
+  if (state.placePhysicalIndex != null) {
+    els.matrixHoverInfo.textContent = `Tap to place LED #${state.placePhysicalIndex}`;
+  }
+});
+
+els.snapshotCanvas.addEventListener('pointerdown', (e) => {
+  if (state.reviewPreviewMode !== 'snapshot') return;
+  if (e.pointerType === 'touch') e.preventDefault();
+
+  const hitRadius = snapshotHitRadiusPx();
+  const hit = hitTestSnapshotLed(
+    els.snapshotCanvas,
+    e.clientX,
+    e.clientY,
+    state.snapshotImage,
+    getFoundLeds(),
+    hitRadius
+  );
+
+  // Waiting for Confirm Move — tapping another mapped LED switches the pending selection
+  if (state.pendingMovePhysicalIndex != null) {
+    if (hit) {
+      requestMoveConfirm(hit.physicalIndex);
+    } else {
+      toast(`Confirm Move for LED #${state.pendingMovePhysicalIndex} first, then tap the new spot.`, 'info');
+    }
+    return;
+  }
+
+  // Armed place mode: only the confirmed LED can be placed; taps never grab a neighbor
+  if (state.manualPlaceMode) {
+    const targetIdx = state.placePhysicalIndex;
+    if (targetIdx == null) {
+      toast('Select an unfound LED chip first.', 'info');
+      return;
+    }
+    const norm = clientToNormalizedSnapshot(
+      els.snapshotCanvas,
+      e.clientX,
+      e.clientY,
+      state.snapshotImage
+    );
+    if (!norm) {
+      toast('Tap inside the camera image area.', 'info');
+      return;
+    }
+    applyManualPlacement(targetIdx, norm.x, norm.y, { advance: true });
+    return;
+  }
+
+  // Idle Camera View: tap a mapped LED to start Confirm → retap flow (no free drag)
+  if (hit) {
+    requestMoveConfirm(hit.physicalIndex);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (state.pendingMovePhysicalIndex != null) {
+    clearPendingMove();
+    updateManualPlaceBanner();
+    renderReviewCanvas();
+    toast('Move cancelled.', 'info');
+    return;
+  }
+  if (state.manualPlaceMode) {
+    exitManualPlaceMode();
   }
 });
 

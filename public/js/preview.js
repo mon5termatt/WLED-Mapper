@@ -176,10 +176,99 @@ export function renderCameraOverlay(canvas, state) {
 }
 
 /**
- * Draws the post-scan snapshot background + mapped LED overlay.
+ * Letterboxed image rect inside the snapshot canvas (CSS pixels).
  */
-export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, highlightPhysicalIndex) {
+export function computeSnapshotDrawRect(canvas, snapshotImg) {
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  let drawX = 0;
+  let drawY = 0;
+  let drawW = w;
+  let drawH = h;
+
+  if (snapshotImg && snapshotImg.complete && snapshotImg.naturalWidth > 0) {
+    const imgAspect = snapshotImg.naturalWidth / snapshotImg.naturalHeight;
+    const boxAspect = w / Math.max(1e-6, h);
+    if (imgAspect > boxAspect) {
+      drawW = w;
+      drawH = w / imgAspect;
+      drawY = (h - drawH) / 2;
+    } else {
+      drawH = h;
+      drawW = h * imgAspect;
+      drawX = (w - drawW) / 2;
+    }
+  }
+
+  return { drawX, drawY, drawW, drawH, cssW: w, cssH: h };
+}
+
+/**
+ * Maps a client click to normalized [0..1] snapshot coordinates, or null if outside the image.
+ */
+export function clientToNormalizedSnapshot(canvas, clientX, clientY, snapshotImg) {
+  const layout = computeSnapshotDrawRect(canvas, snapshotImg);
+  if (!layout || layout.drawW <= 0 || layout.drawH <= 0) return null;
+  const rect = canvas.getBoundingClientRect();
+  const px = clientX - rect.left;
+  const py = clientY - rect.top;
+  if (
+    px < layout.drawX ||
+    py < layout.drawY ||
+    px > layout.drawX + layout.drawW ||
+    py > layout.drawY + layout.drawH
+  ) {
+    return null;
+  }
+  return {
+    x: Math.max(0, Math.min(1, (px - layout.drawX) / layout.drawW)),
+    y: Math.max(0, Math.min(1, (py - layout.drawY) / layout.drawH)),
+  };
+}
+
+/**
+ * Hit-tests a found LED dot on the review snapshot (CSS pixel radius).
+ */
+export function hitTestSnapshotLed(canvas, clientX, clientY, snapshotImg, foundLeds, radiusPx = 12) {
+  const layout = computeSnapshotDrawRect(canvas, snapshotImg);
+  if (!layout) return null;
+  const rect = canvas.getBoundingClientRect();
+  const px = clientX - rect.left;
+  const py = clientY - rect.top;
+  let best = null;
+  let bestDist = radiusPx;
+
+  for (const led of foundLeds || []) {
+    if (led.x == null || led.y == null) continue;
+    const lx = layout.drawX + led.x * layout.drawW;
+    const ly = layout.drawY + led.y * layout.drawH;
+    const dist = Math.hypot(px - lx, py - ly);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = led;
+    }
+  }
+  return best;
+}
+
+/**
+ * Draws the post-scan snapshot background + mapped LED overlay.
+ * @param {object} [options]
+ * @param {number|null} [options.highlightPhysicalIndex]
+ * @param {boolean} [options.placeMode]
+ * @param {number|null} [options.placePhysicalIndex]
+ * @param {{x:number,y:number}|null} [options.cursorNorm]
+ */
+export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, highlightPhysicalIndex, options = {}) {
   if (!canvas) return;
+  const placeMode = Boolean(options.placeMode);
+  const placePhysicalIndex =
+    options.placePhysicalIndex != null ? options.placePhysicalIndex : highlightPhysicalIndex;
+  const cursorNorm = options.cursorNorm || null;
+  const hiIdx = highlightPhysicalIndex;
+
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const targetW = Math.max(1, Math.round(rect.width * dpr));
@@ -198,39 +287,57 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
   ctx.fillStyle = '#090d16';
   ctx.fillRect(0, 0, w, h);
 
-  let drawX = 0;
-  let drawY = 0;
-  let drawW = w;
-  let drawH = h;
+  const layout = computeSnapshotDrawRect(canvas, snapshotImg) || {
+    drawX: 0,
+    drawY: 0,
+    drawW: w,
+    drawH: h,
+  };
+  const { drawX, drawY, drawW, drawH } = layout;
 
   if (snapshotImg && snapshotImg.complete && snapshotImg.naturalWidth > 0) {
-    const imgAspect = snapshotImg.naturalWidth / snapshotImg.naturalHeight;
-    const boxAspect = w / h;
-    if (imgAspect > boxAspect) {
-      drawW = w;
-      drawH = w / imgAspect;
-      drawY = (h - drawH) / 2;
-    } else {
-      drawH = h;
-      drawW = h * imgAspect;
-      drawX = (w - drawW) / 2;
-    }
     ctx.globalAlpha = 0.72;
     ctx.drawImage(snapshotImg, drawX, drawY, drawW, drawH);
     ctx.globalAlpha = 1;
+  }
+
+  if (placeMode) {
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(drawX + 1, drawY + 1, Math.max(0, drawW - 2), Math.max(0, drawH - 2));
+    ctx.setLineDash([]);
+    ctx.font = '700 12px monospace';
+    ctx.fillStyle = 'rgba(250, 204, 21, 0.95)';
+    const tip =
+      placePhysicalIndex != null
+        ? `Tap to place LED #${placePhysicalIndex}`
+        : 'Select an LED, then tap to place';
+    ctx.fillText(tip, drawX + 10, drawY + 18);
   }
 
   // Draw dots
   for (const led of foundLeds || []) {
     const px = drawX + led.x * drawW;
     const py = drawY + led.y * drawH;
-    const isHi = highlightPhysicalIndex === led.physicalIndex;
+    const isHi = hiIdx === led.physicalIndex;
+    const isManual = Boolean(led.manual);
+
     ctx.beginPath();
-    ctx.arc(px, py, isHi ? 7.5 : 4, 0, Math.PI * 2);
+    if (isManual) {
+      const s = isHi ? 7 : 4.5;
+      ctx.moveTo(px, py - s);
+      ctx.lineTo(px + s, py);
+      ctx.lineTo(px, py + s);
+      ctx.lineTo(px - s, py);
+      ctx.closePath();
+    } else {
+      ctx.arc(px, py, isHi ? 7.5 : 4, 0, Math.PI * 2);
+    }
     ctx.fillStyle = isHi ? '#ffffff' : indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
     ctx.fill();
-    ctx.lineWidth = isHi ? 2.5 : 1;
-    ctx.strokeStyle = isHi ? '#38bdf8' : 'rgba(0,0,0,0.8)';
+    ctx.lineWidth = isHi ? 2.5 : isManual ? 1.6 : 1;
+    ctx.strokeStyle = isHi ? '#38bdf8' : isManual ? '#facc15' : 'rgba(0,0,0,0.8)';
     ctx.stroke();
 
     if (isHi) {
@@ -238,10 +345,26 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
       ctx.fillStyle = '#ffffff';
       ctx.strokeStyle = '#000';
       ctx.lineWidth = 3;
-      const txt = `#${led.physicalIndex}`;
+      const txt = `#${led.physicalIndex}${isManual ? ' ✎' : ''}`;
       ctx.strokeText(txt, px + 10, py - 6);
       ctx.fillText(txt, px + 10, py - 6);
     }
+  }
+
+  if (placeMode && cursorNorm) {
+    const gx = drawX + cursorNorm.x * drawW;
+    const gy = drawY + cursorNorm.y * drawH;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 8, 0, Math.PI * 2);
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(gx - 12, gy);
+    ctx.lineTo(gx + 12, gy);
+    ctx.moveTo(gx, gy - 12);
+    ctx.lineTo(gx, gy + 12);
+    ctx.stroke();
   }
 
   ctx.restore();

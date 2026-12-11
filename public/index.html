@@ -2,11 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#080c14">
   <title>WLED 2D Mapper</title>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
-<body>
+<body class="touch-ready">
   <div class="app-shell">
     <!-- Top App Header -->
     <header class="topbar">
@@ -383,15 +386,35 @@
                 <div class="card-header">
                   <div>
                     <h3>Not Found / Hidden LEDs (<span id="unfoundHeaderCount">0</span>)</h3>
-                    <p class="muted small">Excluded from <code>ledmap.json</code>. Tap any LED to illuminate it on WLED and verify it isn't visible from the front.</p>
+                    <p class="muted small">Omitted from <code>ledmap.json</code> until placed. Illuminate to verify, re-scan, or <strong>manually place</strong> occluded LEDs on the Camera View.</p>
                   </div>
                 </div>
 
                 <div class="verify-toolbar">
+                  <button type="button" id="btnManualPlace" class="btn btn-primary btn-sm" title="Select an unfound LED, then tap the Camera View to place it">Place on Camera</button>
                   <button type="button" id="btnLightAllUnfound" class="btn btn-danger btn-sm">Light All Unfound</button>
                   <button type="button" id="btnLightCompare" class="btn btn-secondary btn-sm" title="Found LEDs Green, Unfound LEDs Red">Found vs Unfound</button>
                   <button type="button" id="btnLightOff" class="btn btn-ghost btn-sm">All Off</button>
-                  <button type="button" id="btnRescanUnfound" class="btn btn-primary btn-sm">Re-scan Unfound Only</button>
+                  <button type="button" id="btnRescanUnfound" class="btn btn-secondary btn-sm">Re-scan Unfound Only</button>
+                </div>
+
+                <div id="manualPlaceBanner" class="manual-place-banner" hidden>
+                  <div>
+                    <strong>Manual place mode</strong>
+                    <span id="manualPlaceHint" class="muted small">Select an unfound LED, then tap the Camera View where it should sit.</span>
+                  </div>
+                  <button type="button" id="btnCancelManualPlace" class="btn btn-ghost btn-xs">Cancel</button>
+                </div>
+
+                <div id="confirmMoveBanner" class="confirm-move-banner" hidden>
+                  <div>
+                    <strong id="confirmMoveTitle">Move LED?</strong>
+                    <span id="confirmMoveHint" class="muted small">Confirm to arm it, then tap the Camera View for the new position.</span>
+                  </div>
+                  <div class="btn-group">
+                    <button type="button" id="btnConfirmMove" class="btn btn-primary btn-sm">Confirm Move</button>
+                    <button type="button" id="btnCancelConfirmMove" class="btn btn-ghost btn-sm">Cancel</button>
+                  </div>
                 </div>
 
                 <div class="stepper-bar" id="unfoundStepperBar">
@@ -414,7 +437,7 @@
                 <div class="card-header">
                   <div>
                     <h3>Found / Mapped LEDs (<span id="foundHeaderCount">0</span>)</h3>
-                    <p class="muted small">Tap to highlight &amp; illuminate on WLED. Remove any false reflection to exclude it from the map.</p>
+                    <p class="muted small">Tap to illuminate. Diamonds = manually placed. Use Move → Confirm → retap Camera View to reposition.</p>
                   </div>
                   <select id="foundSortSelect" class="select-xs" aria-label="Sort found LEDs">
                     <option value="index">Sort: Index</option>
