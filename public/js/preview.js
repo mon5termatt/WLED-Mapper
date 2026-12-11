@@ -11,6 +11,46 @@ export function indexToHsl(idx, total) {
   return `hsl(${hue}, 92%, 60%)`;
 }
 
+/** Soft white pulse style for the currently selected LED in the web UI (phase 0..1). */
+export function selectionPulseStyle(phase = 1) {
+  const p = Math.max(0, Math.min(1, Number(phase) || 0));
+  const glow = 0.35 + p * 0.65;
+  const radiusBoost = 2 + p * 5;
+  return {
+    fill: `rgba(255, 255, 255, ${0.45 + p * 0.55})`,
+    stroke: `rgba(255, 255, 255, ${0.55 + p * 0.45})`,
+    halo: `rgba(255, 255, 255, ${0.12 + p * 0.28})`,
+    glow,
+    radiusBoost,
+    phase: p,
+  };
+}
+
+function drawPulsingWhiteMarker(ctx, px, py, pulse, label) {
+  const style = selectionPulseStyle(pulse);
+  ctx.beginPath();
+  ctx.arc(px, py, 12 + style.radiusBoost, 0, Math.PI * 2);
+  ctx.fillStyle = style.halo;
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(px, py, 6 + style.radiusBoost * 0.45, 0, Math.PI * 2);
+  ctx.fillStyle = style.fill;
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = style.stroke;
+  ctx.stroke();
+
+  if (label) {
+    ctx.font = '700 12px monospace';
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.strokeText(label, px + 12, py - 8);
+    ctx.fillText(label, px + 12, py - 8);
+  }
+}
+
 /**
  * Draws the live camera overlay: ROI mask, optional diff heatmap, found LEDs, and active target.
  */
@@ -114,22 +154,28 @@ export function renderCameraOverlay(canvas, state) {
     ctx.stroke();
   }
 
+  const pulsePhase = state.pulsePhase ?? 1;
   for (const led of foundLeds) {
     const px = led.x * w;
     const py = led.y * h;
     const isHighlighted = state.highlightPhysicalIndex === led.physicalIndex;
     const color = indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
 
+    if (isHighlighted) {
+      drawPulsingWhiteMarker(ctx, px, py, pulsePhase, `#${led.physicalIndex}`);
+      continue;
+    }
+
     ctx.beginPath();
-    ctx.arc(px, py, isHighlighted ? 7 : 3.8, 0, Math.PI * 2);
-    ctx.fillStyle = isHighlighted ? '#ffffff' : color;
+    ctx.arc(px, py, 3.8, 0, Math.PI * 2);
+    ctx.fillStyle = color;
     ctx.fill();
-    ctx.lineWidth = isHighlighted ? 2.5 : 1;
-    ctx.strokeStyle = isHighlighted ? '#22c55e' : 'rgba(0, 0, 0, 0.75)';
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
     ctx.stroke();
 
-    if (showLabels || isHighlighted) {
-      ctx.font = isHighlighted ? '700 11px monospace' : '500 9px monospace';
+    if (showLabels) {
+      ctx.font = '500 9px monospace';
       ctx.fillStyle = '#ffffff';
       ctx.strokeStyle = 'rgba(0,0,0,0.85)';
       ctx.lineWidth = 2.5;
@@ -326,6 +372,7 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
   const estimateHint = options.estimateHint || null;
   const showSurrounding = options.showSurrounding !== false;
   const surroundRadius = Number(options.surroundRadius) || 4;
+  const pulsePhase = options.pulsePhase ?? 1;
   const hiIdx = highlightPhysicalIndex;
 
   const surround =
@@ -443,7 +490,8 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
     }
   }
 
-  // Draw dots (neighbors emphasized while placing)
+  // Draw dots (neighbors emphasized while placing; selected LED pulses white)
+  let highlightedFound = false;
   for (const led of foundLeds || []) {
     const px = drawX + led.x * drawW;
     const py = drawY + led.y * drawH;
@@ -455,40 +503,38 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
       surround.upper?.physicalIndex === led.physicalIndex;
     const dimOthers = placeMode && showSurrounding && neighborIds.size > 0 && !isNeighbor && !isHi;
 
+    if (isHi) {
+      highlightedFound = true;
+      drawPulsingWhiteMarker(ctx, px, py, pulsePhase, `#${led.physicalIndex}`);
+      continue;
+    }
+
     ctx.globalAlpha = dimOthers ? 0.22 : 1;
     ctx.beginPath();
     if (isManual) {
-      const s = isHi || isAnchor ? 8 : isNeighbor ? 6 : 4.5;
+      const s = isAnchor ? 8 : isNeighbor ? 6 : 4.5;
       ctx.moveTo(px, py - s);
       ctx.lineTo(px + s, py);
       ctx.lineTo(px, py + s);
       ctx.lineTo(px - s, py);
       ctx.closePath();
     } else {
-      ctx.arc(px, py, isHi || isAnchor ? 8 : isNeighbor ? 6 : 4, 0, Math.PI * 2);
+      ctx.arc(px, py, isAnchor ? 8 : isNeighbor ? 6 : 4, 0, Math.PI * 2);
     }
 
     if (isAnchor && surround.lower?.physicalIndex === led.physicalIndex) {
       ctx.fillStyle = '#4ade80';
     } else if (isAnchor && surround.upper?.physicalIndex === led.physicalIndex) {
       ctx.fillStyle = '#38bdf8';
-    } else if (isHi) {
-      ctx.fillStyle = '#ffffff';
     } else {
       ctx.fillStyle = indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
     }
     ctx.fill();
-    ctx.lineWidth = isHi || isAnchor ? 2.5 : isNeighbor ? 2 : isManual ? 1.6 : 1;
-    ctx.strokeStyle = isHi
-      ? '#38bdf8'
-      : isAnchor
-        ? '#fff'
-        : isManual
-          ? '#facc15'
-          : 'rgba(0,0,0,0.8)';
+    ctx.lineWidth = isAnchor ? 2.5 : isNeighbor ? 2 : isManual ? 1.6 : 1;
+    ctx.strokeStyle = isAnchor ? '#fff' : isManual ? '#facc15' : 'rgba(0,0,0,0.8)';
     ctx.stroke();
 
-    if (isHi || isNeighbor) {
+    if (isNeighbor) {
       ctx.font = isAnchor ? '700 12px monospace' : '700 11px monospace';
       ctx.fillStyle = '#ffffff';
       ctx.strokeStyle = '#000';
@@ -496,11 +542,23 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
       let txt = `#${led.physicalIndex}`;
       if (surround.lower?.physicalIndex === led.physicalIndex) txt += ' ◀ prev';
       if (surround.upper?.physicalIndex === led.physicalIndex) txt += ' next ▶';
-      else if (isManual && isHi) txt += ' ✎';
       ctx.strokeText(txt, px + 10, py - 6);
       ctx.fillText(txt, px + 10, py - 6);
     }
     ctx.globalAlpha = 1;
+  }
+
+  // Unmapped selection: pulse white at estimate / place target so it still shows in the UI
+  if (
+    !highlightedFound &&
+    hiIdx != null &&
+    (placeMode || estimateHint) &&
+    estimateHint?.x != null &&
+    estimateHint?.y != null
+  ) {
+    const px = drawX + estimateHint.x * drawW;
+    const py = drawY + estimateHint.y * drawH;
+    drawPulsingWhiteMarker(ctx, px, py, pulsePhase, `#${hiIdx} · select`);
   }
 
   if (placeMode && cursorNorm) {
@@ -571,6 +629,8 @@ export function renderMatrixPreview(canvas, builtMap, options = {}) {
   const totalLeds = options.totalLeds || placements.length || 1;
   const highlightIdx = options.highlightPhysicalIndex ?? null;
   const liveColors = options.liveColors || null; // Map<physicalIndex, [r,g,b]>
+  const pulsePhase = options.pulsePhase ?? 1;
+  const pulse = selectionPulseStyle(pulsePhase);
 
   const gap = cellSize >= 10 ? 1.5 : cellSize >= 6 ? 1 : 0.4;
   const radius = cellSize >= 12 ? 3 : cellSize >= 6 ? 1.5 : 0;
@@ -596,7 +656,7 @@ export function renderMatrixPreview(canvas, builtMap, options = {}) {
         const [cr, cg, cb] = liveColors.get(phys);
         fill = `rgb(${cr}, ${cg}, ${cb})`;
       } else if (isHi) {
-        fill = '#ffffff';
+        fill = pulse.fill;
       }
 
       ctx.fillStyle = fill;
@@ -609,7 +669,21 @@ export function renderMatrixPreview(canvas, builtMap, options = {}) {
       }
 
       if (isHi) {
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = pulse.stroke;
+        ctx.lineWidth = 2 + pulsePhase * 1.5;
+        ctx.strokeRect(x - 1, y - 1, sz + 2, sz + 2);
+        ctx.fillStyle = pulse.halo;
+        ctx.fillRect(x - 3, y - 3, sz + 6, sz + 6);
+        // redraw cell on top of halo
+        ctx.fillStyle = pulse.fill;
+        if (radius > 0 && ctx.roundRect) {
+          ctx.beginPath();
+          ctx.roundRect(x, y, sz, sz, radius);
+          ctx.fill();
+        } else {
+          ctx.fillRect(x, y, sz, sz);
+        }
+        ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2;
         ctx.strokeRect(x - 1, y - 1, sz + 2, sz + 2);
       } else if (isDisp && options.showCollisions !== false) {
@@ -619,7 +693,7 @@ export function renderMatrixPreview(canvas, builtMap, options = {}) {
       }
 
       if (cellSize >= 20) {
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.fillStyle = isHi ? '#000000' : 'rgba(0, 0, 0, 0.85)';
         ctx.font = `700 ${Math.min(11, Math.floor(cellSize * 0.42))}px monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';

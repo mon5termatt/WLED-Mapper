@@ -261,6 +261,9 @@ const state = {
   unfoundCursor: -1,
   blinkTimer: null,
   blinkOn: false,
+  uiPulsePhase: 1,
+  uiPulseRaf: null,
+  uiPulseStartedAt: 0,
   waveRunning: false,
   waveLiveColors: null,
   builtMap: null,
@@ -781,6 +784,7 @@ function redrawCameraOverlay() {
     totalLeds: state.scanMeta?.segLen || getSelectedScanScope()?.segLen || 1,
     activeMarker: state.activeMarker,
     highlightPhysicalIndex: state.litPhysicalIndex,
+    pulsePhase: state.uiPulsePhase,
   });
 }
 
@@ -1022,8 +1026,7 @@ async function restoreWledNow() {
       }),
     });
     state.savedWledState = null;
-    state.litPhysicalIndex = null;
-    updateUnfoundSelectionUI();
+    setSelectedLed(null);
     toast('Restored original WLED state.', 'ok');
   } catch (err) {
     toast(`Restore failed: ${err.message}`, 'err');
@@ -1760,7 +1763,45 @@ function stopBlink() {
   state.blinkOn = false;
 }
 
-function buildSurroundIlluminatePayload(targetLed, color = [255, 50, 50]) {
+function stopUiSelectionPulse() {
+  if (state.uiPulseRaf) {
+    cancelAnimationFrame(state.uiPulseRaf);
+    state.uiPulseRaf = null;
+  }
+  state.uiPulsePhase = 1;
+}
+
+function startUiSelectionPulse() {
+  stopUiSelectionPulse();
+  state.uiPulseStartedAt = performance.now();
+  const tick = (now) => {
+    // ~1.25Hz soft sine pulse
+    const t = (now - state.uiPulseStartedAt) / 800;
+    state.uiPulsePhase = (Math.sin(t * Math.PI * 2) + 1) / 2;
+    if (state.activeTab === 'review') {
+      renderReviewCanvas();
+    } else if (state.activeTab === 'scan') {
+      redrawCameraOverlay();
+    }
+    state.uiPulseRaf = requestAnimationFrame(tick);
+  };
+  state.uiPulseRaf = requestAnimationFrame(tick);
+}
+
+function setSelectedLed(physicalIndex) {
+  state.litPhysicalIndex = physicalIndex;
+  if (physicalIndex == null) {
+    stopUiSelectionPulse();
+  } else {
+    startUiSelectionPulse();
+  }
+  updateUnfoundSelectionUI();
+}
+
+const WHITE_PULSE_BRIGHT = [255, 255, 255];
+const WHITE_PULSE_DIM = [28, 28, 28];
+
+function buildSurroundIlluminatePayload(targetLed, color = WHITE_PULSE_BRIGHT) {
   const payload = [
     {
       relIdx: targetLed.relIdx,
@@ -1791,48 +1832,90 @@ function buildSurroundIlluminatePayload(targetLed, color = [255, 50, 50]) {
   return payload;
 }
 
-async function illuminateSingleLed(ledRecord, color = [255, 50, 50], allowBlink = true) {
+/**
+ * Pulses an unmapped LED white on the strip so its physical location is obvious.
+ * Optionally keeps surrounding mapped neighbors lit (green/cyan) while placing.
+ */
+async function pulseUnmappedLedWhite(ledRecord, { withNeighbors = false } = {}) {
   stopBlink();
   stopWaveTest();
 
-  state.litPhysicalIndex = ledRecord.physicalIndex;
-  updateUnfoundSelectionUI();
+  setSelectedLed(ledRecord.physicalIndex);
   renderReviewCanvas();
 
   const showNeighbors =
+    withNeighbors &&
     state.manualPlaceMode &&
     state.showSurroundingWhilePlacing &&
     state.placePhysicalIndex === ledRecord.physicalIndex;
-  const payload = showNeighbors
-    ? buildSurroundIlluminatePayload(ledRecord, color)
-    : [{ relIdx: ledRecord.relIdx, physicalIndex: ledRecord.physicalIndex, color }];
+
+  const brightPayload = showNeighbors
+    ? buildSurroundIlluminatePayload(ledRecord, WHITE_PULSE_BRIGHT)
+    : [
+        {
+          relIdx: ledRecord.relIdx,
+          physicalIndex: ledRecord.physicalIndex,
+          color: WHITE_PULSE_BRIGHT,
+        },
+      ];
 
   try {
-    await sendIlluminate(payload);
+    await sendIlluminate(brightPayload);
     if (showNeighbors) {
       const { lower, upper } = getSurroundingMappedLeds(getFoundLeds(), ledRecord.physicalIndex, 3);
       const lo = lower ? `#${lower.physicalIndex}` : '—';
       const hi = upper ? `#${upper.physicalIndex}` : '—';
-      els.activeUnfoundLabel.textContent = `Placing #${ledRecord.physicalIndex} · neighbors ${lo} (green) → ${hi} (cyan)`;
+      els.activeUnfoundLabel.textContent = `Pulsing #${ledRecord.physicalIndex} WHITE · neighbors ${lo} (green) → ${hi} (cyan)`;
     } else {
-      els.activeUnfoundLabel.textContent = `Illuminating LED #${ledRecord.physicalIndex}${ledRecord.relIdx !== ledRecord.physicalIndex ? ` (seg #${ledRecord.relIdx})` : ''}`;
+      els.activeUnfoundLabel.textContent = `Pulsing LED #${ledRecord.physicalIndex} WHITE on strip`;
     }
+
+    // Soft pulse: bright white ↔ dim white (not hard off) so it stays findable
+    let phase = 0;
+    state.blinkOn = true;
+    state.blinkTimer = setInterval(async () => {
+      phase = 1 - phase;
+      state.blinkOn = phase === 0;
+      const targetColor = phase === 0 ? WHITE_PULSE_BRIGHT : WHITE_PULSE_DIM;
+      try {
+        const frame = showNeighbors
+          ? buildSurroundIlluminatePayload(ledRecord, targetColor)
+          : [
+              {
+                relIdx: ledRecord.relIdx,
+                physicalIndex: ledRecord.physicalIndex,
+                color: targetColor,
+              },
+            ];
+        await sendIlluminate(frame);
+      } catch {
+        stopBlink();
+      }
+    }, 380);
+  } catch (err) {
+    toast(`Could not pulse LED #${ledRecord.physicalIndex}: ${err.message}`, 'err');
+  }
+}
+
+async function illuminateSingleLed(ledRecord, color = [255, 50, 50], allowBlink = true) {
+  stopBlink();
+  stopWaveTest();
+
+  setSelectedLed(ledRecord.physicalIndex);
+  renderReviewCanvas();
+
+  const payload = [{ relIdx: ledRecord.relIdx, physicalIndex: ledRecord.physicalIndex, color }];
+
+  try {
+    await sendIlluminate(payload);
+    els.activeUnfoundLabel.textContent = `Illuminating LED #${ledRecord.physicalIndex}${ledRecord.relIdx !== ledRecord.physicalIndex ? ` (seg #${ledRecord.relIdx})` : ''}`;
 
     if (allowBlink && els.blinkSelectedCheckbox.checked) {
       state.blinkOn = true;
       state.blinkTimer = setInterval(async () => {
         state.blinkOn = !state.blinkOn;
         try {
-          // Keep neighbors steady; only blink the target LED
-          const frame = showNeighbors
-            ? buildSurroundIlluminatePayload(
-                ledRecord,
-                state.blinkOn ? color : [0, 0, 0]
-              ).filter((p) => p.physicalIndex !== ledRecord.physicalIndex || state.blinkOn)
-            : state.blinkOn
-              ? payload
-              : [];
-          await sendIlluminate(frame);
+          await sendIlluminate(state.blinkOn ? payload : []);
         } catch {
           stopBlink();
         }
@@ -1855,8 +1938,7 @@ async function illuminateAllUnfound() {
     await sendIlluminate(
       unfound.map((u) => ({ relIdx: u.relIdx, physicalIndex: u.physicalIndex, color: [255, 35, 35] }))
     );
-    state.litPhysicalIndex = null;
-    updateUnfoundSelectionUI();
+    setSelectedLed(null);
     els.activeUnfoundLabel.textContent = `Illuminating ALL ${unfound.length} unfound LEDs in RED`;
     toast(`Illuminated ${unfound.length} unfound LEDs in RED so you can verify they are hidden.`, 'info');
   } catch (err) {
@@ -1873,8 +1955,7 @@ async function illuminateCompareFoundVsUnfound() {
       ...getUnfoundLeds().map((u) => ({ relIdx: u.relIdx, physicalIndex: u.physicalIndex, color: [255, 30, 30] })),
     ];
     await sendIlluminate(leds);
-    state.litPhysicalIndex = null;
-    updateUnfoundSelectionUI();
+    setSelectedLed(null);
     els.activeUnfoundLabel.textContent = 'GREEN = Mapped (Found) · RED = Omitted (Not Found)';
     toast('Showing Found LEDs in GREEN and Unfound LEDs in RED.', 'info');
   } catch (err) {
@@ -1887,8 +1968,7 @@ async function turnAllReviewLedsOff() {
   stopWaveTest();
   try {
     await sendIlluminate([]);
-    state.litPhysicalIndex = null;
-    updateUnfoundSelectionUI();
+    setSelectedLed(null);
     renderReviewCanvas();
     els.activeUnfoundLabel.textContent = 'All LEDs turned off.';
   } catch (err) {
@@ -2009,11 +2089,10 @@ function requestMoveConfirm(physicalIndex) {
     state.placeCursorNorm = null;
   }
   state.pendingMovePhysicalIndex = physicalIndex;
-  state.litPhysicalIndex = physicalIndex;
+  setSelectedLed(physicalIndex);
   setReviewPreviewMode('snapshot');
   updateConfirmMoveBanner();
   updateManualPlaceBanner();
-  updateUnfoundSelectionUI();
   renderReviewCanvas();
 
   const rec = state.scanResults.find((r) => r.physicalIndex === physicalIndex);
@@ -2040,7 +2119,7 @@ function enterManualPlaceMode(physicalIndex = null) {
   state.manualPlaceMode = true;
   if (physicalIndex != null) {
     state.placePhysicalIndex = physicalIndex;
-    state.litPhysicalIndex = physicalIndex;
+    setSelectedLed(physicalIndex);
   } else if (state.placePhysicalIndex == null && state.litPhysicalIndex != null) {
     const stillUnfound = getUnfoundLeds().some((u) => u.physicalIndex === state.litPhysicalIndex);
     if (stillUnfound) state.placePhysicalIndex = state.litPhysicalIndex;
@@ -2170,9 +2249,9 @@ function startPlaceUnfoundLed(led, cursorIdx = null) {
   if (!led) return;
   if (cursorIdx != null) state.unfoundCursor = cursorIdx;
   enterManualPlaceMode(led.physicalIndex);
-  // Illuminate after place mode is on so surrounding neighbors light up too
-  illuminateSingleLed(led, [255, 45, 45], true);
-  els.activeUnfoundLabel.textContent = `Placing #${led.physicalIndex} — tap near the yellow estimate / between green→cyan neighbors`;
+  // Pulse white after place mode is on so surrounding neighbors light up too
+  pulseUnmappedLedWhite(led, { withNeighbors: true });
+  els.activeUnfoundLabel.textContent = `Placing #${led.physicalIndex} — white pulse on strip; tap near yellow estimate on photo`;
 }
 
 function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
@@ -2188,7 +2267,7 @@ function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
   rec.peakDelta = rec.peakDelta ?? 0;
   rec.snr = rec.snr ?? 0;
 
-  state.litPhysicalIndex = physicalIndex;
+  setSelectedLed(physicalIndex);
   state.placeCursorNorm = null;
   clearPendingMove();
 
@@ -2198,14 +2277,14 @@ function applyManualPlacement(physicalIndex, x, y, { advance = true } = {}) {
       const next = nextUnfound[0];
       state.placePhysicalIndex = next.physicalIndex;
       state.unfoundCursor = 0;
-      illuminateSingleLed(next, [255, 45, 45], true);
+      pulseUnmappedLedWhite(next, { withNeighbors: true });
       updateManualPlaceBanner();
       requestAnimationFrame(() => {
         els.unfoundLedGrid
           ?.querySelector(`[data-phys="${next.physicalIndex}"]`)
           ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       });
-      toast(`Placed LED #${physicalIndex}. Next: #${next.physicalIndex}`, 'ok', 2800);
+      toast(`Placed LED #${physicalIndex}. Next: #${next.physicalIndex} (pulsing white)`, 'ok', 2800);
     } else {
       state.placePhysicalIndex = null;
       state.manualPlaceMode = false;
@@ -2239,6 +2318,7 @@ function renderReviewCanvas() {
         totalLeds: state.scanMeta?.totalLeds || state.scanResults.length,
         highlightPhysicalIndex: state.litPhysicalIndex,
         liveColors: state.waveLiveColors,
+        pulsePhase: state.uiPulsePhase,
       });
     }
   } else {
@@ -2246,8 +2326,13 @@ function renderReviewCanvas() {
     els.snapshotCanvas.hidden = false;
     els.previewStage?.classList.toggle('place-mode', state.manualPlaceMode);
     const placeIdx = state.placePhysicalIndex;
+    const selectedIdx = state.litPhysicalIndex;
     const estimateHint =
-      state.manualPlaceMode && placeIdx != null ? estimatePositionForLed(placeIdx) : null;
+      selectedIdx != null && !getFoundLeds().some((l) => l.physicalIndex === selectedIdx)
+        ? estimatePositionForLed(selectedIdx)
+        : state.manualPlaceMode && placeIdx != null
+          ? estimatePositionForLed(placeIdx)
+          : null;
     renderReviewSnapshot(
       els.snapshotCanvas,
       state.snapshotImage,
@@ -2261,6 +2346,7 @@ function renderReviewCanvas() {
         estimateHint,
         showSurrounding: state.showSurroundingWhilePlacing,
         surroundRadius: 4,
+        pulsePhase: state.uiPulsePhase,
       }
     );
   }
@@ -2311,9 +2397,9 @@ function renderUnfoundGrid(unfound) {
     row.className = `unfound-row${state.litPhysicalIndex === led.physicalIndex || armed ? ' lit' : ''}`;
     row.dataset.phys = String(led.physicalIndex);
     row.innerHTML = `
-      <div class="unfound-row-main" title="Tap to illuminate LED #${led.physicalIndex} on WLED">
+      <div class="unfound-row-main" title="Tap to pulse LED #${led.physicalIndex} WHITE on the strip">
         <strong>#${led.physicalIndex}</strong>
-        <small>${armed ? 'Armed — tap Camera View' : `Not in map · Δ${led.peakDelta ?? 0}`}</small>
+        <small>${armed ? 'Armed — tap Camera View' : `Not in map · tap to pulse white`}</small>
       </div>
       <div class="btn-group">
         <button type="button" class="btn btn-primary btn-xs" data-action="place" title="Tap photo to add this LED to Found">Place</button>
@@ -2322,8 +2408,12 @@ function renderUnfoundGrid(unfound) {
     `;
     row.querySelector('.unfound-row-main').addEventListener('click', () => {
       state.unfoundCursor = idx;
-      illuminateSingleLed(led, [255, 45, 45], true);
-      if (state.manualPlaceMode) armUnfoundForPlacement(led, idx);
+      if (state.manualPlaceMode) {
+        armUnfoundForPlacement(led, idx);
+        pulseUnmappedLedWhite(led, { withNeighbors: true });
+      } else {
+        pulseUnmappedLedWhite(led, { withNeighbors: false });
+      }
     });
     row.querySelector('[data-action="place"]').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2426,8 +2516,12 @@ function stepUnfound(delta) {
     state.unfoundCursor = (state.unfoundCursor + delta + unfound.length) % unfound.length;
   }
   const led = unfound[state.unfoundCursor];
-  illuminateSingleLed(led, [255, 45, 45], true);
-  if (state.manualPlaceMode) armUnfoundForPlacement(led, state.unfoundCursor);
+  if (state.manualPlaceMode) {
+    armUnfoundForPlacement(led, state.unfoundCursor);
+    pulseUnmappedLedWhite(led, { withNeighbors: true });
+  } else {
+    pulseUnmappedLedWhite(led, { withNeighbors: false });
+  }
   const row = els.unfoundLedGrid.querySelector(`[data-phys="${led.physicalIndex}"]`);
   row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -3711,7 +3805,7 @@ els.btnManualPlace.addEventListener('click', () => {
   const seedIdx = unfound.findIndex((u) => u.physicalIndex === seed.physicalIndex);
   state.unfoundCursor = seedIdx;
   enterManualPlaceMode(seed.physicalIndex);
-  illuminateSingleLed(seed, [255, 45, 45], true);
+  pulseUnmappedLedWhite(seed, { withNeighbors: true });
 });
 els.btnCancelManualPlace.addEventListener('click', () => exitManualPlaceMode());
 els.showSurroundingCheckbox?.addEventListener('change', () => {
@@ -3719,7 +3813,7 @@ els.showSurroundingCheckbox?.addEventListener('change', () => {
   renderReviewCanvas();
   if (state.manualPlaceMode && state.placePhysicalIndex != null) {
     const led = state.scanResults.find((r) => r.physicalIndex === state.placePhysicalIndex);
-    if (led) illuminateSingleLed(led, [255, 45, 45], true);
+    if (led) pulseUnmappedLedWhite(led, { withNeighbors: true });
   }
 });
 els.btnConfirmMove.addEventListener('click', confirmPendingMove);
