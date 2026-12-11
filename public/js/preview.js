@@ -254,12 +254,68 @@ export function hitTestSnapshotLed(canvas, clientX, clientY, snapshotImg, foundL
 }
 
 /**
+ * Finds mapped LEDs near a target physical index for place-mode guidance.
+ * Always includes nearest lower/upper neighbors when they exist.
+ */
+export function getSurroundingMappedLeds(foundLeds, placePhysicalIndex, radius = 4) {
+  const list = (foundLeds || []).filter((l) => l?.x != null && l?.y != null);
+  if (placePhysicalIndex == null || list.length === 0) {
+    return { neighbors: [], lower: null, upper: null };
+  }
+
+  const sorted = [...list].sort((a, b) => a.physicalIndex - b.physicalIndex);
+  let lower = null;
+  let upper = null;
+  for (const led of sorted) {
+    if (led.physicalIndex < placePhysicalIndex) lower = led;
+    if (led.physicalIndex > placePhysicalIndex && !upper) upper = led;
+  }
+
+  const byDist = sorted
+    .map((led) => ({
+      led,
+      dist: Math.abs(led.physicalIndex - placePhysicalIndex),
+      side:
+        led.physicalIndex < placePhysicalIndex
+          ? 'before'
+          : led.physicalIndex > placePhysicalIndex
+            ? 'after'
+            : 'self',
+    }))
+    .filter((n) => n.side !== 'self' && n.dist <= radius)
+    .sort((a, b) => a.dist - b.dist || a.led.physicalIndex - b.led.physicalIndex);
+
+  // Ensure nearest lower/upper are present even if outside radius window
+  const seen = new Set(byDist.map((n) => n.led.physicalIndex));
+  if (lower && !seen.has(lower.physicalIndex)) {
+    byDist.push({
+      led: lower,
+      dist: placePhysicalIndex - lower.physicalIndex,
+      side: 'before',
+    });
+  }
+  if (upper && !seen.has(upper.physicalIndex)) {
+    byDist.push({
+      led: upper,
+      dist: upper.physicalIndex - placePhysicalIndex,
+      side: 'after',
+    });
+  }
+
+  byDist.sort((a, b) => a.led.physicalIndex - b.led.physicalIndex);
+  return { neighbors: byDist, lower, upper };
+}
+
+/**
  * Draws the post-scan snapshot background + mapped LED overlay.
  * @param {object} [options]
  * @param {number|null} [options.highlightPhysicalIndex]
  * @param {boolean} [options.placeMode]
  * @param {number|null} [options.placePhysicalIndex]
  * @param {{x:number,y:number}|null} [options.cursorNorm]
+ * @param {{x:number,y:number}|null} [options.estimateHint]
+ * @param {boolean} [options.showSurrounding=true]
+ * @param {number} [options.surroundRadius=4]
  */
 export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, highlightPhysicalIndex, options = {}) {
   if (!canvas) return;
@@ -267,7 +323,16 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
   const placePhysicalIndex =
     options.placePhysicalIndex != null ? options.placePhysicalIndex : highlightPhysicalIndex;
   const cursorNorm = options.cursorNorm || null;
+  const estimateHint = options.estimateHint || null;
+  const showSurrounding = options.showSurrounding !== false;
+  const surroundRadius = Number(options.surroundRadius) || 4;
   const hiIdx = highlightPhysicalIndex;
+
+  const surround =
+    placeMode && showSurrounding && placePhysicalIndex != null
+      ? getSurroundingMappedLeds(foundLeds, placePhysicalIndex, surroundRadius)
+      : { neighbors: [], lower: null, upper: null };
+  const neighborIds = new Set(surround.neighbors.map((n) => n.led.physicalIndex));
 
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -296,7 +361,7 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
   const { drawX, drawY, drawW, drawH } = layout;
 
   if (snapshotImg && snapshotImg.complete && snapshotImg.naturalWidth > 0) {
-    ctx.globalAlpha = 0.72;
+    ctx.globalAlpha = placeMode && showSurrounding ? 0.55 : 0.72;
     ctx.drawImage(snapshotImg, drawX, drawY, drawW, drawH);
     ctx.globalAlpha = 1;
   }
@@ -309,46 +374,133 @@ export function renderReviewSnapshot(canvas, snapshotImg, foundLeds, totalLeds, 
     ctx.setLineDash([]);
     ctx.font = '700 12px monospace';
     ctx.fillStyle = 'rgba(250, 204, 21, 0.95)';
-    const tip =
+    let tip =
       placePhysicalIndex != null
         ? `Tap to place LED #${placePhysicalIndex}`
         : 'Select an LED, then tap to place';
+    if (surround.lower || surround.upper) {
+      const lo = surround.lower ? `#${surround.lower.physicalIndex}` : '—';
+      const hi = surround.upper ? `#${surround.upper.physicalIndex}` : '—';
+      tip += `  ·  neighbors ${lo} → ${hi}`;
+    }
     ctx.fillText(tip, drawX + 10, drawY + 18);
   }
 
-  // Draw dots
+  // Guide line + estimate ghost between nearest neighbors
+  if (placeMode && showSurrounding && placePhysicalIndex != null) {
+    const pts = [];
+    if (surround.lower) {
+      pts.push({
+        x: drawX + surround.lower.x * drawW,
+        y: drawY + surround.lower.y * drawH,
+        label: `#${surround.lower.physicalIndex}`,
+      });
+    }
+    if (estimateHint) {
+      pts.push({
+        x: drawX + estimateHint.x * drawW,
+        y: drawY + estimateHint.y * drawH,
+        label: `#${placePhysicalIndex}?`,
+        ghost: true,
+      });
+    }
+    if (surround.upper) {
+      pts.push({
+        x: drawX + surround.upper.x * drawW,
+        y: drawY + surround.upper.y * drawH,
+        label: `#${surround.upper.physicalIndex}`,
+      });
+    }
+
+    if (pts.length >= 2) {
+      ctx.beginPath();
+      ctx.setLineDash([5, 5]);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+      ctx.lineWidth = 2;
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    if (estimateHint) {
+      const gx = drawX + estimateHint.x * drawW;
+      const gy = drawY + estimateHint.y * drawH;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 10, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.28)';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#facc15';
+      ctx.stroke();
+      ctx.font = '700 11px monospace';
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 3;
+      const gLabel = `est #${placePhysicalIndex}`;
+      ctx.strokeText(gLabel, gx + 12, gy - 8);
+      ctx.fillText(gLabel, gx + 12, gy - 8);
+    }
+  }
+
+  // Draw dots (neighbors emphasized while placing)
   for (const led of foundLeds || []) {
     const px = drawX + led.x * drawW;
     const py = drawY + led.y * drawH;
     const isHi = hiIdx === led.physicalIndex;
     const isManual = Boolean(led.manual);
+    const isNeighbor = neighborIds.has(led.physicalIndex);
+    const isAnchor =
+      surround.lower?.physicalIndex === led.physicalIndex ||
+      surround.upper?.physicalIndex === led.physicalIndex;
+    const dimOthers = placeMode && showSurrounding && neighborIds.size > 0 && !isNeighbor && !isHi;
 
+    ctx.globalAlpha = dimOthers ? 0.22 : 1;
     ctx.beginPath();
     if (isManual) {
-      const s = isHi ? 7 : 4.5;
+      const s = isHi || isAnchor ? 8 : isNeighbor ? 6 : 4.5;
       ctx.moveTo(px, py - s);
       ctx.lineTo(px + s, py);
       ctx.lineTo(px, py + s);
       ctx.lineTo(px - s, py);
       ctx.closePath();
     } else {
-      ctx.arc(px, py, isHi ? 7.5 : 4, 0, Math.PI * 2);
+      ctx.arc(px, py, isHi || isAnchor ? 8 : isNeighbor ? 6 : 4, 0, Math.PI * 2);
     }
-    ctx.fillStyle = isHi ? '#ffffff' : indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
+
+    if (isAnchor && surround.lower?.physicalIndex === led.physicalIndex) {
+      ctx.fillStyle = '#4ade80';
+    } else if (isAnchor && surround.upper?.physicalIndex === led.physicalIndex) {
+      ctx.fillStyle = '#38bdf8';
+    } else if (isHi) {
+      ctx.fillStyle = '#ffffff';
+    } else {
+      ctx.fillStyle = indexToHsl(led.relIdx ?? led.physicalIndex, totalLeds);
+    }
     ctx.fill();
-    ctx.lineWidth = isHi ? 2.5 : isManual ? 1.6 : 1;
-    ctx.strokeStyle = isHi ? '#38bdf8' : isManual ? '#facc15' : 'rgba(0,0,0,0.8)';
+    ctx.lineWidth = isHi || isAnchor ? 2.5 : isNeighbor ? 2 : isManual ? 1.6 : 1;
+    ctx.strokeStyle = isHi
+      ? '#38bdf8'
+      : isAnchor
+        ? '#fff'
+        : isManual
+          ? '#facc15'
+          : 'rgba(0,0,0,0.8)';
     ctx.stroke();
 
-    if (isHi) {
-      ctx.font = '700 11px monospace';
+    if (isHi || isNeighbor) {
+      ctx.font = isAnchor ? '700 12px monospace' : '700 11px monospace';
       ctx.fillStyle = '#ffffff';
       ctx.strokeStyle = '#000';
       ctx.lineWidth = 3;
-      const txt = `#${led.physicalIndex}${isManual ? ' ✎' : ''}`;
+      let txt = `#${led.physicalIndex}`;
+      if (surround.lower?.physicalIndex === led.physicalIndex) txt += ' ◀ prev';
+      if (surround.upper?.physicalIndex === led.physicalIndex) txt += ' next ▶';
+      else if (isManual && isHi) txt += ' ✎';
       ctx.strokeText(txt, px + 10, py - 6);
       ctx.fillText(txt, px + 10, py - 6);
     }
+    ctx.globalAlpha = 1;
   }
 
   if (placeMode && cursorNorm) {
