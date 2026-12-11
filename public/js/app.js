@@ -39,6 +39,8 @@ const els = {
   discoveryStatus: $('discoveryStatus'),
   discoveredDevicesList: $('discoveredDevicesList'),
   savedScansList: $('savedScansList'),
+  btnMergeSelectedScans: $('btnMergeSelectedScans'),
+  mergeHint: $('mergeHint'),
 
   // Scan view
   remoteCameraBar: $('remoteCameraBar'),
@@ -82,6 +84,9 @@ const els = {
   scanSegmentSection: $('scanSegmentSection'),
   wledTotalLedsLabel: $('wledTotalLedsLabel'),
   segmentSelect: $('segmentSelect'),
+  scanSideSelect: $('scanSideSelect'),
+  scanSideCustomWrap: $('scanSideCustomWrap'),
+  scanSideCustomInput: $('scanSideCustomInput'),
   scopeLedCountLabel: $('scopeLedCountLabel'),
   stuckLedmapWarning: $('stuckLedmapWarning'),
   stuckLedmapText: $('stuckLedmapText'),
@@ -119,6 +124,10 @@ const els = {
   btnDownloadSnapshot: $('btnDownloadSnapshot'),
   btnReviewBackups: $('btnReviewBackups'),
   btnReviewRestore: $('btnReviewRestore'),
+  reviewSideSelect: $('reviewSideSelect'),
+  reviewSideCustomWrap: $('reviewSideCustomWrap'),
+  reviewSideCustomInput: $('reviewSideCustomInput'),
+  reviewScopeLabel: $('reviewScopeLabel'),
   snapshotStatusLabel: $('snapshotStatusLabel'),
 
   unfoundHeaderCount: $('unfoundHeaderCount'),
@@ -546,7 +555,7 @@ function updateActiveDeviceUI() {
 
   const allOpt = document.createElement('option');
   allOpt.value = 'all';
-  allOpt.textContent = `Full Physical Output · ${st.ledCount} LEDs (0–${Math.max(0, st.ledCount - 1)})`;
+  allOpt.textContent = `All LEDs on controller · ${st.ledCount} LEDs (0–${Math.max(0, st.ledCount - 1)})`;
   els.segmentSelect.appendChild(allOpt);
 
   if (prevVal && Array.from(els.segmentSelect.options).some((o) => o.value === prevVal)) {
@@ -686,10 +695,52 @@ async function loadSavedScans() {
   }
 }
 
+function getSideLabelFromControls(selectEl, customInputEl) {
+  if (!selectEl) return '';
+  const val = selectEl.value;
+  if (val === 'custom') return (customInputEl?.value || '').trim();
+  return val || '';
+}
+
+function syncSideCustomVisibility(selectEl, wrapEl) {
+  if (!selectEl || !wrapEl) return;
+  wrapEl.hidden = selectEl.value !== 'custom';
+}
+
+function applySideToSelect(selectEl, customInputEl, wrapEl, side) {
+  if (!selectEl) return;
+  const value = String(side || '');
+  const known = Array.from(selectEl.options).some((o) => o.value === value && value !== 'custom');
+  if (!value) {
+    selectEl.value = '';
+  } else if (known) {
+    selectEl.value = value;
+  } else {
+    selectEl.value = 'custom';
+    if (customInputEl) customInputEl.value = value;
+  }
+  syncSideCustomVisibility(selectEl, wrapEl);
+}
+
+function updateMergeSelectedButton() {
+  if (!els.btnMergeSelectedScans) return;
+  const selected = Array.from(
+    els.savedScansList.querySelectorAll('input[data-merge-id]:checked')
+  ).map((el) => el.getAttribute('data-merge-id'));
+  els.btnMergeSelectedScans.disabled = selected.length < 2;
+  if (els.mergeHint) {
+    els.mergeHint.textContent =
+      selected.length < 2
+        ? 'Select 2+ scans from the same controller to combine left/right (or any segments).'
+        : `${selected.length} selected — merge builds one ledmap with absolute indices for both sides.`;
+  }
+}
+
 function renderSavedScans() {
   if (state.savedScans.length === 0) {
     els.savedScansList.innerHTML =
       '<div class="empty-state">No saved scans yet. Complete a scan and click Save Session to keep it here.</div>';
+    if (els.btnMergeSelectedScans) els.btnMergeSelectedScans.disabled = true;
     return;
   }
   els.savedScansList.innerHTML = '';
@@ -700,18 +751,25 @@ function renderSavedScans() {
     const photoBadge = scan.hasSnapshot || scan.snapshotUrl
       ? '<span class="badge badge-ok">Photo</span>'
       : '<span class="badge badge-warn">No photo</span>';
+    const side = scan.meta?.side || '';
+    const sideBadge = side ? `<span class="badge badge-ok">${escapeHtml(side)}</span>` : '';
+    const scope = scan.meta?.scopeLabel || (scan.meta?.scanAll ? 'All LEDs' : `Seg ${scan.meta?.segmentId ?? '?'}`);
     const row = document.createElement('div');
     row.className = 'device-item';
     row.innerHTML = `
+      <label class="checkbox-row compact" style="margin:0;" title="Select for merge">
+        <input type="checkbox" data-merge-id="${escapeHtml(scan.id)}">
+      </label>
       <div class="device-meta">
-        <div class="device-name">${escapeHtml(scan.mapName || scan.meta?.deviceName || 'Saved Scan')} ${photoBadge}</div>
-        <div class="device-sub">${escapeHtml(scan.meta?.host || '')} · ${foundCnt}/${totalCnt} visible · ${escapeHtml(when)}</div>
+        <div class="device-name">${escapeHtml(scan.mapName || scan.meta?.deviceName || 'Saved Scan')} ${sideBadge} ${photoBadge}</div>
+        <div class="device-sub">${escapeHtml(scan.meta?.host || '')} · ${escapeHtml(scope)} · ${foundCnt}/${totalCnt} visible · ${escapeHtml(when)}</div>
       </div>
       <div class="btn-group">
         <button type="button" class="btn btn-primary btn-sm" data-action="load">Load</button>
         <button type="button" class="btn btn-ghost btn-xs" data-action="delete">Delete</button>
       </div>
     `;
+    row.querySelector('input[data-merge-id]').addEventListener('change', updateMergeSelectedButton);
     row.querySelector('[data-action="load"]').addEventListener('click', () => loadScanSessionIntoState(scan));
     row.querySelector('[data-action="delete"]').addEventListener('click', async () => {
       await api(`/api/scans/${encodeURIComponent(scan.id)}`, { method: 'DELETE' });
@@ -720,6 +778,118 @@ function renderSavedScans() {
     });
     els.savedScansList.appendChild(row);
   }
+  updateMergeSelectedButton();
+}
+
+/**
+ * Combine multiple segment/side scans into one session with absolute physical indices.
+ * WLED can only activate one ledmap — dual outputs must live in a single merged map.
+ */
+async function mergeSelectedScanSessions() {
+  const ids = Array.from(els.savedScansList.querySelectorAll('input[data-merge-id]:checked')).map(
+    (el) => el.getAttribute('data-merge-id')
+  );
+  if (ids.length < 2) {
+    toast('Select at least two saved scans to merge.', 'info');
+    return;
+  }
+
+  const fullScans = [];
+  for (const id of ids) {
+    try {
+      const payload = await api(`/api/scans/${encodeURIComponent(id)}`);
+      if (payload?.scan) fullScans.push(payload.scan);
+    } catch (err) {
+      toast(`Could not load scan ${id}: ${err.message}`, 'err');
+      return;
+    }
+  }
+
+  const hosts = new Set(fullScans.map((s) => s.meta?.host).filter(Boolean));
+  if (hosts.size > 1) {
+    toast('Merge only works for scans from the same WLED controller/host.', 'warn', 4500);
+    return;
+  }
+
+  const byPhys = new Map();
+  let totalLeds = 0;
+  const sides = [];
+  const scopeParts = [];
+  let host = null;
+  let deviceName = null;
+  let frameAspect = 1;
+  let snapshotDataUrl = null;
+  let snapshotUrl = null;
+
+  for (const scan of fullScans) {
+    host = host || scan.meta?.host || null;
+    deviceName = deviceName || scan.meta?.deviceName || scan.mapName || null;
+    frameAspect = scan.meta?.frameAspect || frameAspect;
+    totalLeds = Math.max(
+      totalLeds,
+      Number(scan.meta?.totalLeds) || 0,
+      ...(scan.results || []).map((r) => Number(r.physicalIndex) + 1)
+    );
+    if (scan.meta?.side) sides.push(scan.meta.side);
+    if (scan.meta?.scopeLabel) scopeParts.push(scan.meta.scopeLabel);
+    if (!snapshotUrl && !snapshotDataUrl) {
+      snapshotUrl = scan.snapshotUrl || null;
+      snapshotDataUrl = scan.snapshotDataUrl || null;
+    }
+    for (const r of scan.results || []) {
+      const prev = byPhys.get(r.physicalIndex);
+      if (!prev) {
+        byPhys.set(r.physicalIndex, { ...r });
+      } else if (r.found && !prev.found) {
+        byPhys.set(r.physicalIndex, { ...r });
+      } else if (r.found && prev.found && (r.peakDelta || 0) > (prev.peakDelta || 0)) {
+        byPhys.set(r.physicalIndex, { ...r });
+      }
+    }
+  }
+
+  const results = Array.from(byPhys.values()).sort((a, b) => a.physicalIndex - b.physicalIndex);
+  const sideLabel = sides.length ? [...new Set(sides)].join('+') : 'Merged';
+  const mapName = `${deviceName || 'WLED'} ${sideLabel}`.slice(0, 40);
+
+  state.currentScanId = null;
+  state.scanResults = results;
+  state.scanMeta = {
+    deviceName: deviceName || 'WLED',
+    host,
+    scopeLabel: scopeParts.join(' + ') || 'Merged segments',
+    segmentId: 0,
+    scanAll: true,
+    segStart: 0,
+    segLen: totalLeds,
+    totalLeds,
+    frameAspect,
+    scannedAt: new Date().toISOString(),
+    side: sideLabel,
+    mergedFrom: ids,
+  };
+  state.snapshotUrl = snapshotUrl;
+  state.snapshotDataUrl = snapshotDataUrl || null;
+  setSnapshotFromSource(getActiveSnapshotSrc());
+  els.mapNameInput.value = mapName;
+  applySideToSelect(els.reviewSideSelect, els.reviewSideCustomInput, els.reviewSideCustomWrap, sideLabel);
+  if (els.reviewScopeLabel) {
+    els.reviewScopeLabel.textContent = state.scanMeta.scopeLabel;
+  }
+
+  autoFitGridDimensions();
+  updateNavBadge();
+  updateSnapshotStatusUI();
+  switchTab('review');
+  setReviewPreviewMode(getActiveSnapshotSrc() ? 'snapshot' : 'matrix');
+
+  const foundCnt = getFoundLeds().length;
+  toast(
+    `Merged ${fullScans.length} scans → ${results.length} LEDs (${foundCnt} mapped). Save, then deploy one ledmap.json.`,
+    'ok',
+    5500
+  );
+  await saveCurrentScanSession({ quiet: false, auto: false });
 }
 
 async function loadScanSessionIntoState(scan) {
@@ -739,6 +909,15 @@ async function loadScanSessionIntoState(scan) {
   state.snapshotUrl = full.snapshotUrl || null;
   state.snapshotDataUrl = full.snapshotDataUrl || null;
   setSnapshotFromSource(getActiveSnapshotSrc());
+  applySideToSelect(
+    els.reviewSideSelect,
+    els.reviewSideCustomInput,
+    els.reviewSideCustomWrap,
+    full.meta?.side || ''
+  );
+  if (els.reviewScopeLabel) {
+    els.reviewScopeLabel.textContent = full.meta?.scopeLabel || '';
+  }
 
   if (full.gridConfig) {
     els.mapNameInput.value = full.gridConfig.name || full.mapName || 'WLED 2D Map';
@@ -1400,6 +1579,7 @@ async function startScan(remoteCmd = null) {
   }
 
   if (!isRescan || !state.scanMeta) {
+    const side = getSideLabelFromControls(els.scanSideSelect, els.scanSideCustomInput);
     state.scanMeta = {
       deviceName,
       host,
@@ -1411,7 +1591,12 @@ async function startScan(remoteCmd = null) {
       totalLeds: scope.totalLeds,
       frameAspect: camera.frameAspect,
       scannedAt: new Date().toISOString(),
+      side: side || '',
     };
+    if (side) {
+      els.mapNameInput.value = `${deviceName} ${side}`.slice(0, 38);
+    }
+    applySideToSelect(els.reviewSideSelect, els.reviewSideCustomInput, els.reviewSideCustomWrap, side);
   }
 
   state.isScanning = true;
@@ -2375,6 +2560,17 @@ function renderReviewTab() {
   if (els.btnEstimateAllUnfound) els.btnEstimateAllUnfound.disabled = unfound.length === 0;
   if (els.btnManualPlace) els.btnManualPlace.disabled = unfound.length === 0;
 
+  if (els.reviewScopeLabel) {
+    const side = state.scanMeta?.side ? ` · ${state.scanMeta.side}` : '';
+    els.reviewScopeLabel.textContent = `${state.scanMeta?.scopeLabel || 'Scan'}${side}`;
+  }
+  applySideToSelect(
+    els.reviewSideSelect,
+    els.reviewSideCustomInput,
+    els.reviewSideCustomWrap,
+    state.scanMeta?.side || ''
+  );
+
   renderUnfoundGrid(unfound);
   renderFoundList(found);
   rebuildMapAndRender();
@@ -2891,6 +3087,10 @@ async function saveCurrentScanSession({ quiet = false, auto = false } = {}) {
       const snap = captureScanSnapshotDataUrl(0.9);
       if (snap) state.snapshotDataUrl = snap;
     }
+
+    const side = getSideLabelFromControls(els.reviewSideSelect, els.reviewSideCustomInput);
+    if (!state.scanMeta) state.scanMeta = {};
+    state.scanMeta.side = side || state.scanMeta.side || '';
 
     const payload = await api('/api/scans', {
       method: 'POST',
@@ -3735,6 +3935,25 @@ els.btnClearRoi.addEventListener('click', () => {
 
 els.btnReloadWledStatus.addEventListener('click', () => refreshSelectedWledStatus(false));
 els.segmentSelect.addEventListener('change', updateScopeSummary);
+els.scanSideSelect?.addEventListener('change', () => {
+  syncSideCustomVisibility(els.scanSideSelect, els.scanSideCustomWrap);
+});
+els.reviewSideSelect?.addEventListener('change', () => {
+  syncSideCustomVisibility(els.reviewSideSelect, els.reviewSideCustomWrap);
+  if (!state.scanMeta) state.scanMeta = {};
+  state.scanMeta.side = getSideLabelFromControls(els.reviewSideSelect, els.reviewSideCustomInput);
+  if (els.reviewScopeLabel) {
+    const side = state.scanMeta.side ? ` · ${state.scanMeta.side}` : '';
+    els.reviewScopeLabel.textContent = `${state.scanMeta.scopeLabel || 'Scan'}${side}`;
+  }
+});
+els.reviewSideCustomInput?.addEventListener('change', () => {
+  if (!state.scanMeta) state.scanMeta = {};
+  state.scanMeta.side = getSideLabelFromControls(els.reviewSideSelect, els.reviewSideCustomInput);
+});
+els.btnMergeSelectedScans?.addEventListener('click', () => {
+  mergeSelectedScanSessions().catch((err) => toast(err.message, 'err'));
+});
 
 els.btnAimAllOn.addEventListener('click', () => runAimAll(true));
 els.btnAimAllOff.addEventListener('click', () => runAimAll(false));

@@ -1189,6 +1189,14 @@ input[type="range"] {
   opacity: 0.78;
 }
 
+.saved-scans-list .device-item {
+  align-items: center;
+}
+
+.saved-scans-list .device-item > .checkbox-row {
+  flex-shrink: 0;
+}
+
 .found-led-list {
   display: flex;
   flex-direction: column;
