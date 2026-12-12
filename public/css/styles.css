@@ -1482,6 +1482,13 @@ body.theater-matrix .device-pill {
   margin-top: 0.7rem;
 }
 
+.deploy-target-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.65rem 0.75rem;
+  align-items: end;
+}
+
 .deploy-options {
   display: flex;
   flex-direction: column;

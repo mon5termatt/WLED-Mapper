@@ -184,6 +184,10 @@ const els = {
   btnTest2dWave: $('btnTest2dWave'),
 
   uploadFilenameSelect: $('uploadFilenameSelect'),
+  deployTargetSelect: $('deployTargetSelect'),
+  deployTargetCustomWrap: $('deployTargetCustomWrap'),
+  deployTargetCustomInput: $('deployTargetCustomInput'),
+  deployTargetHint: $('deployTargetHint'),
   configure2dCheckbox: $('configure2dCheckbox'),
   rebootAfterUploadCheckbox: $('rebootAfterUploadCheckbox'),
   activateAfterUploadCheckbox: $('activateAfterUploadCheckbox'),
@@ -626,6 +630,7 @@ function renderWorkingDevices() {
   if (state.workingDevices.length === 0) {
     els.workingDevicesList.innerHTML =
       '<div class="empty-state">No WLED devices in your working list yet. Discover devices on your network or add an IP above.</div>';
+    refreshDeployTargetSelect();
     return;
   }
 
@@ -656,6 +661,7 @@ function renderWorkingDevices() {
     row.querySelector('[data-action="remove"]').addEventListener('click', () => removeWorkingDevice(dev.id));
     els.workingDevicesList.appendChild(row);
   }
+  refreshDeployTargetSelect();
 }
 
 function renderDiscoveredDevices() {
@@ -1266,6 +1272,7 @@ async function loadScanSessionIntoState(scan) {
   }
   updateNavBadge();
   updateSnapshotStatusUI();
+  refreshDeployTargetSelect({ preferHost: full.meta?.host || state.selectedDevice?.host || null });
   switchTab('review');
   setReviewPreviewMode(getActiveSnapshotSrc() ? 'snapshot' : 'matrix');
   const photoNote = getActiveSnapshotSrc() ? ' with photo' : '';
@@ -3132,6 +3139,7 @@ function renderReviewTab() {
   renderFoundList(found);
   rebuildMapAndRender();
   renderMergePanelAdjustUI();
+  refreshDeployTargetSelect();
   updateSnapshotStatusUI();
 }
 
@@ -3379,15 +3387,164 @@ function downloadLedMapJson() {
   toast(`Downloaded ${filename}`, 'ok');
 }
 
-async function uploadLedMapToWled() {
-  if (!state.builtMap?.ledmap) return;
-  const host = state.selectedDevice?.host || state.scanMeta?.host;
-  if (!host) {
-    toast('Select a WLED device on the Devices tab to upload directly.', 'warn');
+function normalizeHostKey(host) {
+  return String(host || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/+$/, '');
+}
+
+function findWorkingDeviceByHost(host) {
+  const key = normalizeHostKey(host);
+  if (!key) return null;
+  return (
+    state.workingDevices.find(
+      (d) => normalizeHostKey(d.host) === key || normalizeHostKey(d.ip) === key
+    ) || null
+  );
+}
+
+/**
+ * Rebuild the Deploy Target dropdown from the Devices working list + scan host.
+ * Preserves the current selection when possible.
+ */
+function refreshDeployTargetSelect({ preferHost = null } = {}) {
+  const sel = els.deployTargetSelect;
+  if (!sel) return;
+
+  const prev = sel.value;
+  const scanHost = state.scanMeta?.host || '';
+  const selectedHost = state.selectedDevice?.host || '';
+  const options = [];
+
+  const seen = new Set();
+  const addOpt = (value, label) => {
+    const key = normalizeHostKey(value);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    options.push({ value: String(value).trim(), label });
+  };
+
+  for (const dev of state.workingDevices) {
+    const host = dev.host || dev.ip;
+    if (!host) continue;
+    const leds = dev.ledCount != null ? ` · ${dev.ledCount} LEDs` : '';
+    const mark =
+      selectedHost && normalizeHostKey(selectedHost) === normalizeHostKey(host) ? ' ★' : '';
+    addOpt(host, `${dev.name || host} (${host})${leds}${mark}`);
+  }
+
+  if (scanHost && !seen.has(normalizeHostKey(scanHost))) {
+    addOpt(scanHost, `Scan host · ${scanHost}`);
+  }
+
+  addOpt('__custom__', 'Custom host / IP…');
+
+  sel.innerHTML = '';
+  if (options.length === 1 && options[0].value === '__custom__') {
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = 'Add a device on the Devices tab first';
+    sel.appendChild(empty);
+  }
+  for (const opt of options) {
+    const el = document.createElement('option');
+    el.value = opt.value;
+    el.textContent = opt.label;
+    sel.appendChild(el);
+  }
+
+  const prefer =
+    preferHost ||
+    (prev && prev !== '__custom__' ? prev : null) ||
+    selectedHost ||
+    scanHost ||
+    state.workingDevices[0]?.host ||
+    '';
+
+  if (prefer && [...sel.options].some((o) => normalizeHostKey(o.value) === normalizeHostKey(prefer))) {
+    const match = [...sel.options].find((o) => normalizeHostKey(o.value) === normalizeHostKey(prefer));
+    sel.value = match.value;
+  } else if (prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+
+  syncDeployTargetCustomVisibility();
+  updateDeployTargetHint();
+}
+
+function syncDeployTargetCustomVisibility() {
+  const isCustom = els.deployTargetSelect?.value === '__custom__';
+  if (els.deployTargetCustomWrap) els.deployTargetCustomWrap.hidden = !isCustom;
+}
+
+function getDeployTargetSelection() {
+  const raw = els.deployTargetSelect?.value || '';
+  if (!raw) return null;
+
+  if (raw === '__custom__') {
+    const custom = String(els.deployTargetCustomInput?.value || '').trim();
+    if (!custom) return null;
+    const dev = findWorkingDeviceByHost(custom);
+    return {
+      host: custom,
+      deviceId: dev?.id || custom,
+      name: dev?.name || custom,
+      ledCount: dev?.ledCount ?? null,
+      fromCustom: true,
+    };
+  }
+
+  const dev = findWorkingDeviceByHost(raw);
+  return {
+    host: raw,
+    deviceId: dev?.id || state.wledStatus?.mac || raw,
+    name: dev?.name || raw,
+    ledCount: dev?.ledCount ?? null,
+    fromCustom: false,
+  };
+}
+
+function updateDeployTargetHint() {
+  if (!els.deployTargetHint) return;
+  const target = getDeployTargetSelection();
+  const scanHost = state.scanMeta?.host || '';
+  const mapLeds = state.scanMeta?.totalLeds || state.builtMap?.stats?.mappedCount || null;
+  const gridCells =
+    state.builtMap?.ledmap != null
+      ? state.builtMap.ledmap.width * state.builtMap.ledmap.height
+      : null;
+
+  if (!target?.host) {
+    els.deployTargetHint.textContent =
+      'Pick any controller in your Devices list — maps are not locked to the scan host.';
     return;
   }
 
-  const deviceId = state.selectedDevice?.id || state.wledStatus?.mac || host;
+  const parts = [`Will upload to ${target.name} (${target.host})`];
+  if (scanHost && normalizeHostKey(scanHost) !== normalizeHostKey(target.host)) {
+    parts.push(`scan was from ${scanHost}`);
+  }
+  if (target.ledCount != null && mapLeds != null && Number(target.ledCount) < Number(mapLeds)) {
+    parts.push(`⚠ target reports ${target.ledCount} LEDs but map covers ${mapLeds}`);
+  } else if (target.ledCount != null && gridCells != null && Number(target.ledCount) < Number(gridCells)) {
+    parts.push(`note: target ${target.ledCount} LEDs · grid ${gridCells} cells`);
+  }
+  els.deployTargetHint.textContent = parts.join(' · ');
+}
+
+async function uploadLedMapToWled() {
+  if (!state.builtMap?.ledmap) return;
+  refreshDeployTargetSelect();
+  const target = getDeployTargetSelection();
+  if (!target?.host) {
+    toast('Choose a deploy target controller (or enter a custom host).', 'warn');
+    return;
+  }
+
+  const host = target.host;
+  const deviceId = target.deviceId;
   const filename = els.uploadFilenameSelect.value || 'ledmap.json';
   const configure2d = els.configure2dCheckbox.checked;
   const reboot = els.rebootAfterUploadCheckbox.checked;
@@ -3402,7 +3559,7 @@ async function uploadLedMapToWled() {
   els.btnUploadWled.textContent = reboot ? 'Uploading & Rebooting…' : 'Uploading…';
   els.deployStatusBox.hidden = false;
   els.deployStatusBox.textContent =
-    `Uploading /${filename}` +
+    `Uploading /${filename} → ${target.name} (${host})` +
     (configure2d ? `, configuring 2D Matrix (${width}×${height})` : '') +
     (reboot ? ', and rebooting WLED (takes ~5s)…' : '…');
 
@@ -3421,7 +3578,9 @@ async function uploadLedMapToWled() {
       }),
     });
 
-    const parts = [`Uploaded /${result.filename} (${result.bytes} bytes${result.verified ? ', verified' : ''})`];
+    const parts = [
+      `Uploaded /${result.filename} → ${host} (${result.bytes} bytes${result.verified ? ', verified' : ''})`,
+    ];
     if (result.matrixConfigured) parts.push(`2D Matrix set to ${result.width}×${result.height}`);
     if (result.rebooted) parts.push('WLED rebooted');
     if (result.activatedSlot != null) parts.push(`slot #${result.activatedSlot} active`);
@@ -3430,7 +3589,24 @@ async function uploadLedMapToWled() {
     const msg = `${parts.join(' · ')}!`;
     els.deployStatusBox.textContent = msg;
     toast(msg, 'ok', 7000);
-    await refreshSelectedWledStatus(true);
+
+    // If we deployed to the currently selected device, refresh its status
+    if (
+      state.selectedDevice &&
+      normalizeHostKey(state.selectedDevice.host) === normalizeHostKey(host)
+    ) {
+      await refreshSelectedWledStatus(true);
+    } else {
+      // Opportunistically refresh status for the deploy target if it's in the working list
+      const deployedDev = findWorkingDeviceByHost(host);
+      if (deployedDev) {
+        try {
+          await api(`/api/wled/status?host=${encodeURIComponent(host)}`);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   } catch (err) {
     els.deployStatusBox.textContent = `Deploy failed: ${err.message}`;
     toast(`Upload failed: ${err.message}`, 'err', 7000);
@@ -4771,6 +4947,12 @@ els.btnTest2dWave.addEventListener('click', toggle2dWaveTest);
 els.btnUploadWled.addEventListener('click', uploadLedMapToWled);
 els.btnDownloadJson.addEventListener('click', downloadLedMapJson);
 els.btnInspectJson.addEventListener('click', openJsonDialog);
+els.deployTargetSelect?.addEventListener('change', () => {
+  syncDeployTargetCustomVisibility();
+  updateDeployTargetHint();
+});
+els.deployTargetCustomInput?.addEventListener('input', updateDeployTargetHint);
+els.deployTargetCustomInput?.addEventListener('change', updateDeployTargetHint);
 els.btnCopyJson.addEventListener('click', async () => {
   if (!state.builtMap?.ledmap) return;
   await navigator.clipboard?.writeText(JSON.stringify(state.builtMap.ledmap, null, 2)).catch(() => {});

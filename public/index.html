@@ -603,9 +603,17 @@
               <!-- Export & Direct WLED Upload -->
               <div class="card">
                 <h3>Deploy to WLED (One-Click)</h3>
-                <p class="muted small">Uploads one device-wide <code>ledmap.json</code> (WLED can only activate one map at a time). For dual outputs, merge Left+Right scans first, then deploy the combined map. Extra slots (<code>ledmap1.json</code>…) are A/B backups, not simultaneous per-side maps.</p>
+                <p class="muted small">Uploads one device-wide <code>ledmap.json</code> (WLED can only activate one map at a time). Choose any controller as the deploy target — useful when you mapped on a test bench and push to the car (or the reverse). Extra slots (<code>ledmap1.json</code>…) are A/B backups, not simultaneous per-side maps.</p>
 
-                <div class="upload-row">
+                <div class="upload-row deploy-target-row">
+                  <label class="field">
+                    <span class="field-label">Deploy Target Controller</span>
+                    <select id="deployTargetSelect"></select>
+                  </label>
+                  <label class="field" id="deployTargetCustomWrap" hidden>
+                    <span class="field-label">Custom Host / IP</span>
+                    <input type="text" id="deployTargetCustomInput" maxlength="64" placeholder="e.g. 10.100.0.239" autocomplete="off" spellcheck="false">
+                  </label>
                   <label class="field">
                     <span class="field-label">Target Filename on WLED</span>
                     <select id="uploadFilenameSelect">
@@ -622,6 +630,7 @@
                     </select>
                   </label>
                 </div>
+                <p id="deployTargetHint" class="muted small" style="margin: 0.35rem 0 0;">Pick any controller in your Devices list — maps are not locked to the scan host.</p>
 
                 <div class="deploy-options">
                   <label class="checkbox-row">
