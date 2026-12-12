@@ -132,6 +132,8 @@ const els = {
   scanFlipYCheckbox: $('scanFlipYCheckbox'),
   reviewScopeLabel: $('reviewScopeLabel'),
   snapshotStatusLabel: $('snapshotStatusLabel'),
+  mergePanelAdjust: $('mergePanelAdjust'),
+  mergePanelAdjustList: $('mergePanelAdjustList'),
 
   unfoundHeaderCount: $('unfoundHeaderCount'),
   btnManualPlace: $('btnManualPlace'),
@@ -783,6 +785,205 @@ function transformLedForMerge(led, { flipX, flipY, panelIndex, panelCount, layou
   return out;
 }
 
+function getMergePanelCount() {
+  const panels = state.scanMeta?.mergePanels;
+  if (Array.isArray(panels) && panels.length > 1) return panels.length;
+  const fromLeds = state.scanResults.reduce((max, r) => {
+    const p = Number(r.mergePanel);
+    return Number.isFinite(p) ? Math.max(max, p + 1) : max;
+  }, 0);
+  return Math.max(1, fromLeds);
+}
+
+function getMergeLayout() {
+  return state.scanMeta?.mergeLayout || 'side-by-side';
+}
+
+/** Unpack a merged LED into 0–1 coords local to its panel. */
+function unpackMergePanelLocal(led) {
+  const n = getMergePanelCount();
+  const i = Math.max(0, Math.min(n - 1, Number(led.mergePanel) || 0));
+  const layout = getMergeLayout();
+  let lx = Number(led.x);
+  let ly = Number(led.y);
+  if (!Number.isFinite(lx) || !Number.isFinite(ly)) return null;
+  if (layout === 'side-by-side' && n > 1) lx = lx * n - i;
+  else if (layout === 'stacked' && n > 1) ly = ly * n - i;
+  return { lx, ly, i, n, layout };
+}
+
+function packMergePanelLocal(panelIndex, lx, ly) {
+  const n = getMergePanelCount();
+  const i = Math.max(0, Math.min(n - 1, panelIndex));
+  const layout = getMergeLayout();
+  let x = Math.max(0, Math.min(1, lx));
+  let y = Math.max(0, Math.min(1, ly));
+  if (layout === 'side-by-side' && n > 1) x = (i + x) / n;
+  else if (layout === 'stacked' && n > 1) y = (i + y) / n;
+  return {
+    x: Math.max(0, Math.min(1, x)),
+    y: Math.max(0, Math.min(1, y)),
+  };
+}
+
+function ensureMergePanelMeta(panelIndex) {
+  if (!state.scanMeta) state.scanMeta = {};
+  if (!Array.isArray(state.scanMeta.mergePanels)) state.scanMeta.mergePanels = [];
+  while (state.scanMeta.mergePanels.length <= panelIndex) {
+    const idx = state.scanMeta.mergePanels.length;
+    state.scanMeta.mergePanels.push({
+      id: null,
+      side: `Panel ${idx + 1}`,
+      flipX: false,
+      flipY: false,
+      panelIndex: idx,
+      nudgeX: 0,
+      nudgeY: 0,
+    });
+  }
+  const panel = state.scanMeta.mergePanels[panelIndex];
+  if (typeof panel.nudgeX !== 'number') panel.nudgeX = 0;
+  if (typeof panel.nudgeY !== 'number') panel.nudgeY = 0;
+  panel.panelIndex = panelIndex;
+  return panel;
+}
+
+function panelLocalCellSteps(panelIndex) {
+  const width = Math.max(1, Number(els.gridWidthInput?.value) || 16);
+  const height = Math.max(1, Number(els.gridHeightInput?.value) || 24);
+  const n = getMergePanelCount();
+  const layout = getMergeLayout();
+  let cols = width;
+  let rows = height;
+  if (layout === 'side-by-side' && n > 1) cols = Math.max(1, Math.round(width / n));
+  else if (layout === 'stacked' && n > 1) rows = Math.max(1, Math.round(height / n));
+  return { stepX: 1 / cols, stepY: 1 / rows, cols, rows };
+}
+
+/**
+ * Nudge every LED in a merge panel by whole grid cells (local to that panel).
+ */
+function nudgeMergePanel(panelIndex, dxCells, dyCells) {
+  const panel = ensureMergePanelMeta(panelIndex);
+  const { stepX, stepY } = panelLocalCellSteps(panelIndex);
+  let moved = 0;
+  for (const led of state.scanResults) {
+    if (!led.found || led.x == null || led.y == null) continue;
+    if ((Number(led.mergePanel) || 0) !== panelIndex) continue;
+    const local = unpackMergePanelLocal(led);
+    if (!local) continue;
+    const packed = packMergePanelLocal(
+      panelIndex,
+      local.lx + dxCells * stepX,
+      local.ly + dyCells * stepY
+    );
+    led.x = packed.x;
+    led.y = packed.y;
+    moved += 1;
+  }
+  panel.nudgeX = (panel.nudgeX || 0) + dxCells;
+  panel.nudgeY = (panel.nudgeY || 0) + dyCells;
+  return moved;
+}
+
+/**
+ * Flip every LED in a merge panel on X or Y (local to that panel).
+ */
+function flipMergePanel(panelIndex, axis) {
+  const panel = ensureMergePanelMeta(panelIndex);
+  let moved = 0;
+  for (const led of state.scanResults) {
+    if (!led.found || led.x == null || led.y == null) continue;
+    if ((Number(led.mergePanel) || 0) !== panelIndex) continue;
+    const local = unpackMergePanelLocal(led);
+    if (!local) continue;
+    let { lx, ly } = local;
+    if (axis === 'x') lx = 1 - lx;
+    if (axis === 'y') ly = 1 - ly;
+    const packed = packMergePanelLocal(panelIndex, lx, ly);
+    led.x = packed.x;
+    led.y = packed.y;
+    if (axis === 'x') led.mergeFlipX = !led.mergeFlipX;
+    if (axis === 'y') led.mergeFlipY = !led.mergeFlipY;
+    moved += 1;
+  }
+  if (axis === 'x') panel.flipX = !panel.flipX;
+  if (axis === 'y') panel.flipY = !panel.flipY;
+  return moved;
+}
+
+function renderMergePanelAdjustUI() {
+  if (!els.mergePanelAdjust || !els.mergePanelAdjustList) return;
+  const panels = state.scanMeta?.mergePanels;
+  const hasPanels =
+    Array.isArray(panels) &&
+    panels.length > 1 &&
+    state.scanResults.some((r) => r.mergePanel != null);
+
+  els.mergePanelAdjust.hidden = !hasPanels;
+  if (!hasPanels) {
+    els.mergePanelAdjustList.innerHTML = '';
+    return;
+  }
+
+  els.mergePanelAdjustList.innerHTML = '';
+  panels.forEach((panel, idx) => {
+    ensureMergePanelMeta(idx);
+    const p = state.scanMeta.mergePanels[idx];
+    const count = state.scanResults.filter((r) => (Number(r.mergePanel) || 0) === idx && r.found).length;
+    const row = document.createElement('div');
+    row.className = 'merge-panel-row';
+    row.innerHTML = `
+      <div class="merge-panel-row-label">
+        <strong>${escapeHtml(p.side || `Panel ${idx + 1}`)}</strong>
+        <span class="merge-panel-row-meta">${count} LEDs · nudge ${p.nudgeX || 0},${p.nudgeY || 0} cells</span>
+      </div>
+      <div class="merge-panel-row-actions">
+        <button type="button" class="btn btn-ghost btn-xs" data-panel-action="nudge" data-panel="${idx}" data-dx="0" data-dy="-1" title="Shift up 1 cell">↑</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-panel-action="nudge" data-panel="${idx}" data-dx="0" data-dy="1" title="Shift down 1 cell">↓</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-panel-action="nudge" data-panel="${idx}" data-dx="-1" data-dy="0" title="Shift left 1 cell">←</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-panel-action="nudge" data-panel="${idx}" data-dx="1" data-dy="0" title="Shift right 1 cell">→</button>
+        <button type="button" class="btn btn-secondary btn-xs${p.flipX ? ' active' : ''}" data-panel-action="flip" data-panel="${idx}" data-axis="x" title="Flip this side horizontally">Flip X</button>
+        <button type="button" class="btn btn-secondary btn-xs${p.flipY ? ' active' : ''}" data-panel-action="flip" data-panel="${idx}" data-axis="y" title="Flip this side vertically">Flip Y</button>
+      </div>
+    `;
+    els.mergePanelAdjustList.appendChild(row);
+  });
+}
+
+async function handleMergePanelAdjustClick(ev) {
+  const btn = ev.target.closest('[data-panel-action]');
+  if (!btn || !els.mergePanelAdjustList?.contains(btn)) return;
+  const panelIndex = Number(btn.getAttribute('data-panel'));
+  const action = btn.getAttribute('data-panel-action');
+  if (!Number.isFinite(panelIndex)) return;
+
+  let moved = 0;
+  if (action === 'nudge') {
+    const dx = Number(btn.getAttribute('data-dx')) || 0;
+    const dy = Number(btn.getAttribute('data-dy')) || 0;
+    moved = nudgeMergePanel(panelIndex, dx, dy);
+  } else if (action === 'flip') {
+    const axis = btn.getAttribute('data-axis') === 'y' ? 'y' : 'x';
+    moved = flipMergePanel(panelIndex, axis);
+  } else {
+    return;
+  }
+
+  const panel = state.scanMeta?.mergePanels?.[panelIndex];
+  const label = panel?.side || `Panel ${panelIndex + 1}`;
+  rebuildMapAndRender();
+  renderMergePanelAdjustUI();
+  toast(
+    action === 'flip'
+      ? `${label}: Flip ${String(btn.getAttribute('data-axis')).toUpperCase()} (${moved} LEDs)`
+      : `${label}: nudged (${moved} LEDs)`,
+    'ok',
+    1800
+  );
+  await saveCurrentScanSession({ quiet: true, auto: true });
+}
+
 function renderSavedScans() {
   if (state.savedScans.length === 0) {
     els.savedScansList.innerHTML =
@@ -910,6 +1111,8 @@ async function mergeSelectedScanSessions() {
       flipX,
       flipY,
       panelIndex,
+      nudgeX: 0,
+      nudgeY: 0,
     });
     if (!snapshotUrl && !snapshotDataUrl) {
       snapshotUrl = scan.snapshotUrl || null;
@@ -997,6 +1200,7 @@ async function mergeSelectedScanSessions() {
   updateSnapshotStatusUI();
   switchTab('review');
   setReviewPreviewMode('matrix');
+  renderMergePanelAdjustUI();
 
   const foundCnt = getFoundLeds().length;
   toast(
@@ -2699,6 +2903,7 @@ function renderReviewTab() {
   renderUnfoundGrid(unfound);
   renderFoundList(found);
   rebuildMapAndRender();
+  renderMergePanelAdjustUI();
   updateSnapshotStatusUI();
 }
 
@@ -4089,6 +4294,9 @@ els.scanFlipXCheckbox?.addEventListener('change', () => {
 els.scanFlipYCheckbox?.addEventListener('change', () => {
   if (!state.scanMeta) state.scanMeta = {};
   state.scanMeta.scanFlipY = Boolean(els.scanFlipYCheckbox.checked);
+});
+els.mergePanelAdjustList?.addEventListener('click', (ev) => {
+  handleMergePanelAdjustClick(ev).catch((err) => toast(err.message, 'err'));
 });
 
 els.btnAimAllOn.addEventListener('click', () => runAimAll(true));

@@ -1208,6 +1208,68 @@ input[type="range"] {
   margin-top: 0.35rem;
 }
 
+.merge-panel-adjust {
+  margin-top: 0.85rem;
+  padding: 0.75rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.merge-panel-adjust-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  margin-bottom: 0.65rem;
+}
+
+.merge-panel-adjust-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.merge-panel-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.merge-panel-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 7rem;
+}
+
+.merge-panel-row-label strong {
+  font-size: 0.9rem;
+}
+
+.merge-panel-row-meta {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.merge-panel-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.merge-panel-row-actions .btn.active {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.16);
+}
+
 .found-led-list {
   display: flex;
   flex-direction: column;
