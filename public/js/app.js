@@ -134,6 +134,8 @@ const els = {
   snapshotStatusLabel: $('snapshotStatusLabel'),
   mergePanelAdjust: $('mergePanelAdjust'),
   mergePanelAdjustList: $('mergePanelAdjustList'),
+  btnTheaterMode: $('btnTheaterMode'),
+  btnPopoutMatrix: $('btnPopoutMatrix'),
 
   unfoundHeaderCount: $('unfoundHeaderCount'),
   btnManualPlace: $('btnManualPlace'),
@@ -289,6 +291,10 @@ const state = {
   showSurroundingWhilePlacing: true,
   // First tap selects a mapped LED; Confirm is required before the next tap moves it
   pendingMovePhysicalIndex: null,
+
+  // Full-bleed wide matrix preview (readable cells on large maps)
+  theaterMode: false,
+  matrixPopout: null,
 };
 
 // ======================== Helpers ========================
@@ -2531,6 +2537,7 @@ function rebuildMapAndRender() {
     els.matrixCollisionBadge.textContent = `${stats.collisionCount} shifted (max ${stats.maxDisplacement} cells)`;
   }
 
+  syncTheaterCanvasMetrics();
   renderReviewCanvas();
 }
 
@@ -2538,8 +2545,228 @@ function setReviewPreviewMode(mode) {
   state.reviewPreviewMode = mode === 'snapshot' ? 'snapshot' : 'matrix';
   els.btnShowMatrix.classList.toggle('active', state.reviewPreviewMode === 'matrix');
   els.btnShowSnapshot.classList.toggle('active', state.reviewPreviewMode === 'snapshot');
+  if (state.theaterMode && state.reviewPreviewMode !== 'matrix') {
+    setTheaterMode(false);
+  }
+  syncTheaterCanvasMetrics();
   renderReviewCanvas();
 }
+
+const THEATER_MIN_CELL_PX = 14;
+const THEATER_PAD_PX = 28;
+
+/**
+ * Size the matrix canvas so each cell is at least ~14px in theater mode
+ * (scroll inside the stage when the map is wider/taller than the viewport).
+ */
+function syncTheaterCanvasMetrics() {
+  const stage = els.previewStage;
+  if (!stage) return;
+
+  if (!state.theaterMode || state.reviewPreviewMode !== 'matrix') {
+    stage.style.removeProperty('--theater-canvas-w');
+    stage.style.removeProperty('--theater-canvas-h');
+    if (els.matrixCanvas) {
+      els.matrixCanvas.style.width = '';
+      els.matrixCanvas.style.height = '';
+    }
+    return;
+  }
+
+  const cols = Math.max(
+    1,
+    Number(state.builtMap?.ledmap?.width) || Number(els.gridWidthInput?.value) || 16
+  );
+  const rows = Math.max(
+    1,
+    Number(state.builtMap?.ledmap?.height) || Number(els.gridHeightInput?.value) || 24
+  );
+  const needW = cols * THEATER_MIN_CELL_PX + THEATER_PAD_PX;
+  const needH = rows * THEATER_MIN_CELL_PX + THEATER_PAD_PX;
+  const stageW = Math.max(stage.clientWidth, 1);
+  const stageH = Math.max(stage.clientHeight, 1);
+  // Fit when possible; otherwise expand so cells stay readable and allow scroll
+  const canvasW = Math.max(stageW, needW);
+  const canvasH = Math.max(stageH, needH);
+  // Prefer matching matrix aspect when expanding both axes
+  const aspect = cols / rows;
+  let w = canvasW;
+  let h = canvasH;
+  if (w / h > aspect) {
+    h = Math.max(needH, Math.round(w / aspect));
+  } else {
+    w = Math.max(needW, Math.round(h * aspect));
+  }
+  stage.style.setProperty('--theater-canvas-w', `${w}px`);
+  stage.style.setProperty('--theater-canvas-h', `${h}px`);
+}
+
+function setTheaterMode(on) {
+  const enable = Boolean(on);
+  state.theaterMode = enable;
+  els.reviewWorkspace?.classList.toggle('theater-mode', enable);
+  document.body.classList.toggle('theater-matrix', enable);
+  if (els.btnTheaterMode) {
+    els.btnTheaterMode.classList.toggle('active', enable);
+    els.btnTheaterMode.textContent = enable ? 'Exit Theater' : 'Theater';
+    els.btnTheaterMode.setAttribute('aria-pressed', enable ? 'true' : 'false');
+  }
+  if (enable) {
+    if (state.reviewPreviewMode !== 'matrix') setReviewPreviewMode('matrix');
+    else {
+      syncTheaterCanvasMetrics();
+      renderReviewCanvas();
+    }
+    // Re-measure after layout settles (full-bleed + taller stage)
+    requestAnimationFrame(() => {
+      syncTheaterCanvasMetrics();
+      renderReviewCanvas();
+    });
+  } else {
+    syncTheaterCanvasMetrics();
+    renderReviewCanvas();
+  }
+}
+
+function toggleTheaterMode() {
+  setTheaterMode(!state.theaterMode);
+}
+
+const MATRIX_POPOUT_CHANNEL = 'wled-mapper-matrix-popout';
+let matrixPopoutBc = null;
+
+function getMatrixPopoutChannel() {
+  if (matrixPopoutBc) return matrixPopoutBc;
+  try {
+    matrixPopoutBc = new BroadcastChannel(MATRIX_POPOUT_CHANNEL);
+    matrixPopoutBc.onmessage = (ev) => handleMatrixPopoutMessage(ev.data);
+  } catch {
+    matrixPopoutBc = null;
+  }
+  return matrixPopoutBc;
+}
+
+function serializeLiveColors(liveColors) {
+  if (!liveColors) return null;
+  if (liveColors instanceof Map) return Array.from(liveColors.entries());
+  if (typeof liveColors === 'object') return Object.entries(liveColors);
+  return null;
+}
+
+function buildMatrixPopoutPayload() {
+  if (!state.builtMap?.ledmap) return null;
+  return {
+    channel: MATRIX_POPOUT_CHANNEL,
+    type: 'matrix-state',
+    mapName: els.mapNameInput?.value?.trim() || state.scanMeta?.deviceName || 'WLED 2D Map',
+    builtMap: {
+      ledmap: state.builtMap.ledmap,
+      placements: state.builtMap.placements || [],
+      stats: state.builtMap.stats || null,
+    },
+    options: {
+      totalLeds: state.scanMeta?.totalLeds || state.scanResults.length,
+      highlightPhysicalIndex: state.litPhysicalIndex,
+      liveColors: serializeLiveColors(state.waveLiveColors),
+      pulsePhase: state.uiPulsePhase,
+      showCollisions: true,
+    },
+  };
+}
+
+function pushMatrixPopoutState() {
+  const win = state.matrixPopout;
+  if (!win || win.closed) {
+    if (state.matrixPopout) {
+      state.matrixPopout = null;
+      updatePopoutButtonUI();
+    }
+    return;
+  }
+  const payload = buildMatrixPopoutPayload();
+  if (!payload) return;
+
+  // Convert liveColors array back isn't needed — popout accepts entries array
+  // but renderMatrixPreview expects a Map. Fix in popout by converting.
+  try {
+    getMatrixPopoutChannel()?.postMessage(payload);
+  } catch {
+    /* ignore */
+  }
+  try {
+    win.postMessage(payload, window.location.origin);
+  } catch {
+    /* ignore */
+  }
+}
+
+function updatePopoutButtonUI() {
+  const open = Boolean(state.matrixPopout && !state.matrixPopout.closed);
+  if (!els.btnPopoutMatrix) return;
+  els.btnPopoutMatrix.classList.toggle('active', open);
+  els.btnPopoutMatrix.textContent = open ? 'Focus Popout' : 'Pop out';
+}
+
+function openMatrixPopout() {
+  if (state.matrixPopout && !state.matrixPopout.closed) {
+    try {
+      state.matrixPopout.focus();
+    } catch {
+      /* ignore */
+    }
+    pushMatrixPopoutState();
+    return;
+  }
+
+  const cols = Math.max(1, Number(els.gridWidthInput?.value) || 64);
+  const rows = Math.max(1, Number(els.gridHeightInput?.value) || 25);
+  const aspect = cols / Math.max(1, rows);
+  const height = Math.min(900, Math.max(360, Math.round(window.screen.availHeight * 0.55)));
+  const width = Math.min(
+    Math.max(900, Math.round(height * aspect) + 40),
+    Math.max(1000, window.screen.availWidth - 80)
+  );
+  const left = Math.max(0, Math.round((window.screen.availWidth - width) / 2));
+  const top = Math.max(0, Math.round((window.screen.availHeight - height) / 2));
+  const features = `popup=yes,width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`;
+
+  getMatrixPopoutChannel();
+  const win = window.open('./matrix-popout.html', 'wledMapperMatrixPopout', features);
+  if (!win) {
+    toast('Pop-out blocked — allow pop-ups for this site, then try again.', 'warn', 4500);
+    return;
+  }
+  state.matrixPopout = win;
+  updatePopoutButtonUI();
+  // Initial sync after the child boots (ready message also triggers push)
+  setTimeout(() => pushMatrixPopoutState(), 250);
+  setTimeout(() => pushMatrixPopoutState(), 800);
+  toast('Matrix pop-out opened — drag it to your second screen.', 'ok', 3500);
+}
+
+function handleMatrixPopoutMessage(data) {
+  if (!data || data.channel !== MATRIX_POPOUT_CHANNEL) return;
+  if (data.type === 'ready' || data.type === 'pong') {
+    pushMatrixPopoutState();
+    return;
+  }
+  if (data.type === 'closed') {
+    state.matrixPopout = null;
+    updatePopoutButtonUI();
+    return;
+  }
+  if (data.type === 'illuminate') {
+    const idx = Number(data.physicalIndex);
+    if (!Number.isFinite(idx) || idx < 0) return;
+    const rec = state.scanResults.find((r) => r.physicalIndex === idx);
+    if (rec) illuminateSingleLed(rec, [56, 189, 248], false);
+  }
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.origin !== window.location.origin) return;
+  handleMatrixPopoutMessage(ev.data);
+});
 
 function isCoarsePointer() {
   return window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(hover: none)').matches;
@@ -2829,6 +3056,7 @@ function renderReviewCanvas() {
         pulsePhase: state.uiPulsePhase,
       });
     }
+    pushMatrixPopoutState();
   } else {
     els.matrixCanvas.hidden = true;
     els.snapshotCanvas.hidden = false;
@@ -4407,6 +4635,19 @@ els.btnRescanUnfound.addEventListener('click', () => {
 });
 
 els.btnShowMatrix.addEventListener('click', () => setReviewPreviewMode('matrix'));
+els.btnTheaterMode?.addEventListener('click', () => toggleTheaterMode());
+els.btnPopoutMatrix?.addEventListener('click', () => openMatrixPopout());
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.theaterMode) {
+    e.preventDefault();
+    setTheaterMode(false);
+  }
+});
+window.addEventListener('resize', () => {
+  if (!state.theaterMode) return;
+  syncTheaterCanvasMetrics();
+  if (state.activeTab === 'review') renderReviewCanvas();
+});
 els.btnShowSnapshot.addEventListener('click', () => setReviewPreviewMode('snapshot'));
 
 // Matrix interactive hover & click-to-illuminate

@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>WLED Mapper · Matrix Popout</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #080c14;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --border: rgba(148, 163, 184, 0.2);
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        min-height: 100dvh;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem 1rem;
+        padding: 0.45rem 0.75rem;
+        border-bottom: 1px solid var(--border);
+        background: rgba(8, 12, 20, 0.92);
+        flex-shrink: 0;
+      }
+      header strong { font-size: 0.92rem; }
+      header .meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+      #stage {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+        overscroll-behavior: contain;
+        background: #090d16;
+        position: relative;
+      }
+      #matrixCanvas {
+        display: block;
+        width: var(--canvas-w, 100%);
+        height: var(--canvas-h, 100%);
+        min-width: 100%;
+        cursor: crosshair;
+        touch-action: none;
+      }
+      .empty {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: var(--muted);
+        padding: 2rem;
+        text-align: center;
+      }
+      .empty[hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <strong id="title">Matrix Popout</strong>
+        <span class="meta" id="dims">Waiting for mapper…</span>
+      </div>
+      <div class="meta" id="hover">Drag this window to your second screen · click a cell to illuminate</div>
+    </header>
+    <div id="stage">
+      <div class="empty" id="empty">Open Theater / keep the main mapper tab alive — map syncs live here.</div>
+      <canvas id="matrixCanvas"></canvas>
+    </div>
+    <script type="module">
+      import { renderMatrixPreview, hitTestMatrixCell } from './js/preview.js';
+
+      const MIN_CELL = 16;
+      const PAD = 28;
+      const CHANNEL = 'wled-mapper-matrix-popout';
+
+      const els = {
+        stage: document.getElementById('stage'),
+        canvas: document.getElementById('matrixCanvas'),
+        empty: document.getElementById('empty'),
+        dims: document.getElementById('dims'),
+        hover: document.getElementById('hover'),
+        title: document.getElementById('title'),
+      };
+
+      let builtMap = null;
+      let renderOpts = {};
+      let bc = null;
+
+      try {
+        bc = new BroadcastChannel(CHANNEL);
+        bc.onmessage = (ev) => handleMessage(ev.data);
+      } catch {
+        /* ignore */
+      }
+
+      window.addEventListener('message', (ev) => {
+        if (ev.origin !== window.location.origin) return;
+        handleMessage(ev.data);
+      });
+
+      function handleMessage(data) {
+        if (!data || data.channel !== CHANNEL) return;
+        if (data.type === 'matrix-state') {
+          builtMap = data.builtMap || null;
+          renderOpts = data.options || {};
+          if (data.mapName) els.title.textContent = data.mapName;
+          paint();
+        } else if (data.type === 'ping') {
+          postToOpener({ type: 'pong' });
+        }
+      }
+
+      function postToOpener(payload) {
+        const msg = { channel: CHANNEL, ...payload };
+        try {
+          bc?.postMessage(msg);
+        } catch {
+          /* ignore */
+        }
+        try {
+          window.opener?.postMessage(msg, window.location.origin);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      function sizeCanvas() {
+        if (!builtMap?.ledmap) {
+          els.stage.style.removeProperty('--canvas-w');
+          els.stage.style.removeProperty('--canvas-h');
+          return;
+        }
+        const cols = Math.max(1, builtMap.ledmap.width || 1);
+        const rows = Math.max(1, builtMap.ledmap.height || 1);
+        const needW = cols * MIN_CELL + PAD;
+        const needH = rows * MIN_CELL + PAD;
+        const stageW = Math.max(els.stage.clientWidth, 1);
+        const stageH = Math.max(els.stage.clientHeight, 1);
+        const aspect = cols / rows;
+        let w = Math.max(stageW, needW);
+        let h = Math.max(stageH, needH);
+        if (w / h > aspect) h = Math.max(needH, Math.round(w / aspect));
+        else w = Math.max(needW, Math.round(h * aspect));
+        els.stage.style.setProperty('--canvas-w', `${w}px`);
+        els.stage.style.setProperty('--canvas-h', `${h}px`);
+      }
+
+      function paint() {
+        const hasMap = Boolean(builtMap?.ledmap);
+        els.empty.hidden = hasMap;
+        if (!hasMap) {
+          els.dims.textContent = 'No map yet';
+          return;
+        }
+        const { width, height } = builtMap.ledmap;
+        const mapped = builtMap.stats?.mappedCount ?? '—';
+        els.dims.textContent = ` · ${width}×${height} · ${mapped} mapped`;
+        sizeCanvas();
+        const opts = { ...renderOpts };
+        if (Array.isArray(opts.liveColors)) {
+          opts.liveColors = new Map(opts.liveColors);
+        }
+        // Wait a frame so CSS size applies before measuring
+        requestAnimationFrame(() => {
+          renderMatrixPreview(els.canvas, builtMap, opts);
+        });
+      }
+
+      els.canvas.addEventListener('pointermove', (e) => {
+        if (!builtMap) return;
+        const hit = hitTestMatrixCell(els.canvas, e.clientX, e.clientY, builtMap);
+        if (!hit) return;
+        els.hover.textContent =
+          hit.physicalIndex >= 0
+            ? `Cell (${hit.col}, ${hit.row}) → LED #${hit.physicalIndex} · click to illuminate`
+            : `Cell (${hit.col}, ${hit.row}) → empty (-1)`;
+      });
+
+      els.canvas.addEventListener('click', (e) => {
+        if (!builtMap) return;
+        const hit = hitTestMatrixCell(els.canvas, e.clientX, e.clientY, builtMap);
+        if (!hit || hit.physicalIndex < 0) return;
+        postToOpener({ type: 'illuminate', physicalIndex: hit.physicalIndex, col: hit.col, row: hit.row });
+      });
+
+      window.addEventListener('resize', () => paint());
+      window.addEventListener('beforeunload', () => {
+        postToOpener({ type: 'closed' });
+      });
+
+      // Announce ready so parent can push current state
+      postToOpener({ type: 'ready' });
+      paint();
+    </script>
+  </body>
+</html>

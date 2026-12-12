@@ -528,13 +528,17 @@
                     <h3>2D Matrix Preview</h3>
                     <p id="matrixHoverInfo" class="muted small">Hover or tap any mapped cell to inspect &amp; illuminate that LED.</p>
                   </div>
-                  <div class="seg-toggle" role="group" aria-label="Preview mode">
-                    <button type="button" id="btnShowMatrix" class="seg-btn active">2D Grid</button>
-                    <button type="button" id="btnShowSnapshot" class="seg-btn">Camera View</button>
+                  <div class="btn-group wrap" style="gap: 0.45rem;">
+                    <div class="seg-toggle" role="group" aria-label="Preview mode">
+                      <button type="button" id="btnShowMatrix" class="seg-btn active">2D Grid</button>
+                      <button type="button" id="btnShowSnapshot" class="seg-btn">Camera View</button>
+                    </div>
+                    <button type="button" id="btnTheaterMode" class="btn btn-secondary btn-sm" title="Wide full-bleed matrix view with readable cells (Esc to exit)">Theater</button>
+                    <button type="button" id="btnPopoutMatrix" class="btn btn-secondary btn-sm" title="Open matrix on a second window/screen (drag to other monitor)">Pop out</button>
                   </div>
                 </div>
 
-                <div class="preview-stage">
+                <div class="preview-stage" id="previewStage">
                   <canvas id="matrixCanvas"></canvas>
                   <canvas id="snapshotCanvas" hidden></canvas>
                 </div>
