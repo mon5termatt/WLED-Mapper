@@ -533,10 +533,16 @@
                       <button type="button" id="btnShowMatrix" class="seg-btn active">2D Grid</button>
                       <button type="button" id="btnShowSnapshot" class="seg-btn">Camera View</button>
                     </div>
+                    <div class="seg-toggle" role="group" aria-label="Click action">
+                      <button type="button" id="btnInteractIlluminate" class="seg-btn active" title="Tap LEDs to light them on the strip">Illuminate</button>
+                      <button type="button" id="btnInteractMove" class="seg-btn" title="Tap an LED, then tap a new spot on the grid or photo">Move</button>
+                    </div>
                     <button type="button" id="btnTheaterMode" class="btn btn-secondary btn-sm" title="Wide full-bleed matrix view with readable cells (Esc to exit)">Theater</button>
                     <button type="button" id="btnPopoutMatrix" class="btn btn-secondary btn-sm" title="Open matrix on a second window/screen (drag to other monitor)">Pop out</button>
                   </div>
                 </div>
+
+                <p id="interactModeHint" class="muted small" style="margin: 0 0 0.55rem;">Illuminate mode: tap a cell to light that LED. Switch to Move to reposition.</p>
 
                 <div class="preview-stage" id="previewStage">
                   <canvas id="matrixCanvas"></canvas>

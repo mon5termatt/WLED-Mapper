@@ -1,6 +1,6 @@
 import { CameraManager } from './camera.js';
 import { detectLedInFrame } from './detector.js';
-import { buildWledLedMap, suggestGridDimensions } from './mapper.js';
+import { buildWledLedMap, computeBounds, suggestGridDimensions } from './mapper.js';
 import {
   clientToNormalizedSnapshot,
   getSurroundingMappedLeds,
@@ -166,8 +166,11 @@ const els = {
   foundLedList: $('foundLedList'),
 
   matrixHoverInfo: $('matrixHoverInfo'),
+  interactModeHint: $('interactModeHint'),
   btnShowMatrix: $('btnShowMatrix'),
   btnShowSnapshot: $('btnShowSnapshot'),
+  btnInteractIlluminate: $('btnInteractIlluminate'),
+  btnInteractMove: $('btnInteractMove'),
   matrixCanvas: $('matrixCanvas'),
   snapshotCanvas: $('snapshotCanvas'),
   matrixStatsText: $('matrixStatsText'),
@@ -277,6 +280,7 @@ const state = {
 
   // Review & 2D Map state
   reviewPreviewMode: 'matrix', // 'matrix' | 'snapshot'
+  previewInteractMode: 'illuminate', // 'illuminate' | 'move'
   litPhysicalIndex: null,
   unfoundCursor: -1,
   blinkTimer: null,
@@ -2793,28 +2797,81 @@ function updateConfirmMoveBanner() {
     'Confirm this is the right LED, then tap the Camera View for its new position.';
 }
 
+function isMoveInteractMode() {
+  return state.previewInteractMode === 'move';
+}
+
+function updateInteractModeUI() {
+  const move = isMoveInteractMode();
+  els.btnInteractIlluminate?.classList.toggle('active', !move);
+  els.btnInteractMove?.classList.toggle('active', move);
+  els.btnInteractIlluminate?.setAttribute('aria-pressed', !move ? 'true' : 'false');
+  els.btnInteractMove?.setAttribute('aria-pressed', move ? 'true' : 'false');
+  if (els.interactModeHint) {
+    if (move) {
+      const armed = state.placePhysicalIndex;
+      els.interactModeHint.textContent = armed != null
+        ? `Move mode: LED #${armed} selected — tap a new cell/photo spot, or use ←↑↓→ to nudge 1 cell. Esc cancels.`
+        : 'Move mode: tap an LED to select it, then tap a destination (or use arrow keys). Illuminate mode is off.';
+    } else {
+      els.interactModeHint.textContent =
+        'Illuminate mode: tap a cell to light that LED. Switch to Move to reposition.';
+    }
+  }
+  if (els.matrixHoverInfo && !move) {
+    els.matrixHoverInfo.textContent = 'Hover or tap any mapped cell to inspect & illuminate that LED.';
+  }
+}
+
+function setPreviewInteractMode(mode, { silent = false } = {}) {
+  const next = mode === 'move' ? 'move' : 'illuminate';
+  const changed = state.previewInteractMode !== next;
+  state.previewInteractMode = next;
+  if (next === 'illuminate') {
+    state.manualPlaceMode = false;
+    state.placePhysicalIndex = null;
+    state.placeCursorNorm = null;
+    clearPendingMove();
+    updateManualPlaceBanner();
+  } else {
+    clearPendingMove();
+    state.manualPlaceMode = true;
+    if (els.showSurroundingCheckbox) {
+      els.showSurroundingCheckbox.checked = state.showSurroundingWhilePlacing;
+    }
+    updateManualPlaceBanner();
+  }
+  updateInteractModeUI();
+  renderReviewCanvas();
+  if (changed && !silent) {
+    toast(next === 'move' ? 'Move mode on — select an LED, then relocate it.' : 'Illuminate mode on.', 'info', 2500);
+  }
+}
+
 function updateManualPlaceBanner() {
   if (!els.manualPlaceBanner) return;
-  const active = state.manualPlaceMode;
+  const active = state.manualPlaceMode && isMoveInteractMode();
   els.manualPlaceBanner.hidden = !active;
-  els.reviewWorkspace?.classList.toggle('place-layout', active);
+  els.reviewWorkspace?.classList.toggle('place-layout', active && state.reviewPreviewMode === 'snapshot');
   document.body.classList.toggle('placing-leds', active || state.pendingMovePhysicalIndex != null);
   els.previewStage?.classList.toggle('place-mode', active && state.reviewPreviewMode === 'snapshot');
   if (els.btnManualPlace) {
     els.btnManualPlace.classList.toggle('active', active);
-    els.btnManualPlace.textContent = active ? 'Placing…' : 'Place on Camera';
+    els.btnManualPlace.textContent = active ? 'Moving…' : 'Place on Camera';
   }
   if (!active) {
     els.manualPlaceHint.textContent =
-      'Select an unfound LED, then tap the Camera View where it should sit.';
+      'Switch to Move mode (above the preview), select an LED, then tap or use arrow keys.';
+    updateInteractModeUI();
     return;
   }
   if (state.placePhysicalIndex != null) {
-    els.manualPlaceHint.textContent = `LED #${state.placePhysicalIndex} confirmed — tap Camera View for the new spot.`;
+    els.manualPlaceHint.textContent = `LED #${state.placePhysicalIndex} — tap grid/photo or press ←↑↓→ to nudge.`;
   } else {
     els.manualPlaceHint.textContent =
-      'Select an unfound LED chip (or Prev/Next), then tap the Camera View to place it.';
+      'Tap a mapped LED (grid or photo), or an unfound chip, then relocate it.';
   }
+  updateInteractModeUI();
 }
 
 function clearPendingMove() {
@@ -2822,39 +2879,49 @@ function clearPendingMove() {
   updateConfirmMoveBanner();
 }
 
-function requestMoveConfirm(physicalIndex) {
+/**
+ * Arm an LED for relocation in Move mode (works on 2D grid and/or camera photo).
+ */
+function armLedForMove(physicalIndex, { preferSnapshot = false } = {}) {
   if (physicalIndex == null) return;
-  // Starting a confirm cancels any in-progress place/drag so the wrong LED can't move
-  if (state.manualPlaceMode) {
-    state.manualPlaceMode = false;
-    state.placePhysicalIndex = null;
-    state.placeCursorNorm = null;
-  }
-  state.pendingMovePhysicalIndex = physicalIndex;
+  stopWaveTest();
+  clearPendingMove();
+  setPreviewInteractMode('move', { silent: true });
+  state.manualPlaceMode = true;
+  state.placePhysicalIndex = physicalIndex;
+  state.placeCursorNorm = null;
   setSelectedLed(physicalIndex);
-  setReviewPreviewMode('snapshot');
-  updateConfirmMoveBanner();
+  if (preferSnapshot && (getActiveSnapshotSrc() || state.snapshotImage)) {
+    setReviewPreviewMode('snapshot');
+  }
+  if (els.showSurroundingCheckbox) {
+    els.showSurroundingCheckbox.checked = state.showSurroundingWhilePlacing;
+  }
   updateManualPlaceBanner();
+  updateUnfoundSelectionUI();
   renderReviewCanvas();
+  toast(`LED #${physicalIndex} armed — tap destination or use arrow keys.`, 'ok', 2800);
+}
 
-  const rec = state.scanResults.find((r) => r.physicalIndex === physicalIndex);
-  if (rec) illuminateSingleLed(rec, [56, 189, 248], false);
-  toast(`LED #${physicalIndex} selected — tap Confirm Move, then tap the new spot.`, 'info', 4000);
+/** @deprecated Confirm banner kept for Escape/cancel paths; Move mode replaces the two-step confirm. */
+function requestMoveConfirm(physicalIndex) {
+  armLedForMove(physicalIndex, { preferSnapshot: Boolean(getActiveSnapshotSrc() || state.snapshotImage) });
 }
 
 function confirmPendingMove() {
   const idx = state.pendingMovePhysicalIndex;
   if (idx == null) return;
   clearPendingMove();
-  enterManualPlaceMode(idx);
-  els.activeUnfoundLabel.textContent = `LED #${idx} confirmed — tap Camera View to reposition`;
-  toast(`Confirmed LED #${idx}. Tap the Camera View to place it.`, 'ok', 3200);
+  armLedForMove(idx, { preferSnapshot: true });
 }
 
 function enterManualPlaceMode(physicalIndex = null) {
-  if (!getActiveSnapshotSrc() && !state.snapshotImage) {
+  setPreviewInteractMode('move', { silent: true });
+  const needsPhoto = physicalIndex == null || getUnfoundLeds().some((u) => u.physicalIndex === physicalIndex);
+  if (needsPhoto && !getActiveSnapshotSrc() && !state.snapshotImage) {
     toast('No scan photo available. Re-run a scan with the camera (or load a saved session that has a Photo badge).', 'warn', 5000);
-    return;
+    // Still allow matrix-only moves for found LEDs
+    if (physicalIndex == null) return;
   }
   stopWaveTest();
   clearPendingMove();
@@ -2863,13 +2930,14 @@ function enterManualPlaceMode(physicalIndex = null) {
     state.placePhysicalIndex = physicalIndex;
     setSelectedLed(physicalIndex);
   } else if (state.placePhysicalIndex == null && state.litPhysicalIndex != null) {
-    const stillUnfound = getUnfoundLeds().some((u) => u.physicalIndex === state.litPhysicalIndex);
-    if (stillUnfound) state.placePhysicalIndex = state.litPhysicalIndex;
+    state.placePhysicalIndex = state.litPhysicalIndex;
   }
   if (els.showSurroundingCheckbox) {
     els.showSurroundingCheckbox.checked = state.showSurroundingWhilePlacing;
   }
-  setReviewPreviewMode('snapshot');
+  if (getActiveSnapshotSrc() || state.snapshotImage) {
+    setReviewPreviewMode('snapshot');
+  }
   updateManualPlaceBanner();
   updateUnfoundSelectionUI();
   renderReviewCanvas();
@@ -2878,12 +2946,12 @@ function enterManualPlaceMode(physicalIndex = null) {
   });
   if (state.placePhysicalIndex != null) {
     toast(
-      `Tap near the yellow estimate for #${state.placePhysicalIndex} (green=prev, cyan=next on photo/strip).`,
+      `Move LED #${state.placePhysicalIndex}: tap grid/photo or use ←↑↓→.`,
       'info',
       4200
     );
   } else {
-    toast('Select an unfound LED, then tap where it belongs on the camera view.', 'info', 4000);
+    toast('Select an LED, then tap where it belongs (or use arrow keys).', 'info', 4000);
   }
 }
 
@@ -2892,9 +2960,151 @@ function exitManualPlaceMode({ silent = false } = {}) {
   state.placePhysicalIndex = null;
   state.placeCursorNorm = null;
   clearPendingMove();
+  if (isMoveInteractMode()) {
+    // Stay in Move mode so the next LED can be selected; just clear the armed target
+    updateManualPlaceBanner();
+    renderReviewCanvas();
+    if (!silent) toast('Selection cleared — still in Move mode.', 'info');
+    return;
+  }
   updateManualPlaceBanner();
   renderReviewCanvas();
   if (!silent) toast('Manual place mode cancelled.', 'info');
+}
+
+/**
+ * Convert a matrix cell to approximate camera-normalized coords using current map bounds.
+ */
+function matrixCellToCameraNorm(col, row) {
+  const width = Math.max(1, Number(state.builtMap?.ledmap?.width) || Number(els.gridWidthInput?.value) || 16);
+  const height = Math.max(1, Number(state.builtMap?.ledmap?.height) || Number(els.gridHeightInput?.value) || 24);
+  const frameAspect = Number(state.scanMeta?.frameAspect) || 1;
+  const preserveAspect = els.preserveAspectCheckbox?.checked !== false;
+  const flipX = Boolean(els.flipXCheckbox?.checked);
+  const flipY = Boolean(els.flipYCheckbox?.checked);
+
+  const movingIdx = state.placePhysicalIndex;
+  const peers = getFoundLeds().filter(
+    (l) => l.physicalIndex !== movingIdx && l.x != null && l.y != null
+  );
+  const bounds = computeBounds(peers.length ? peers : getFoundLeds(), frameAspect);
+  const gridMaxX = Math.max(0, width - 1);
+  const gridMaxY = Math.max(0, height - 1);
+
+  let gx = Number(col);
+  let gy = Number(row);
+  if (flipX) gx = gridMaxX - gx;
+  if (flipY) gy = gridMaxY - gy;
+
+  let normX;
+  let normY;
+  if (preserveAspect && width > 1 && height > 1) {
+    const scale = Math.min(gridMaxX / bounds.spanX, gridMaxY / bounds.spanY);
+    const usedW = bounds.spanX * scale;
+    const usedH = bounds.spanY * scale;
+    const offsetX = (gridMaxX - usedW) / 2;
+    const offsetY = (gridMaxY - usedH) / 2;
+    normX = usedW > 1e-6 ? (gx - offsetX) / usedW : 0.5;
+    normY = usedH > 1e-6 ? (gy - offsetY) / usedH : 0.5;
+  } else {
+    normX = gridMaxX > 0 ? gx / gridMaxX : 0.5;
+    normY = gridMaxY > 0 ? gy / gridMaxY : 0.5;
+  }
+
+  normX = Math.max(0, Math.min(1, normX));
+  normY = Math.max(0, Math.min(1, normY));
+  const x = (bounds.minX + normX * bounds.spanX) / frameAspect;
+  const y = bounds.minY + normY * bounds.spanY;
+  return {
+    x: Math.max(0, Math.min(1, x)),
+    y: Math.max(0, Math.min(1, y)),
+  };
+}
+
+/**
+ * Find which matrix cell currently holds (or best matches) a physical LED.
+ */
+function findMatrixCellForLed(physicalIndex) {
+  const placement = state.builtMap?.placements?.find((p) => p.physicalIndex === physicalIndex);
+  if (placement && placement.col != null && placement.row != null) {
+    return { col: placement.col, row: placement.row };
+  }
+  const map = state.builtMap?.ledmap?.map;
+  const width = state.builtMap?.ledmap?.width;
+  if (!map || !width) return null;
+  const idx = map.indexOf(physicalIndex);
+  if (idx < 0) return null;
+  return { col: idx % width, row: Math.floor(idx / width) };
+}
+
+/**
+ * Select a Found/Mapped LED so it can be nudged with arrow keys or relocated.
+ * Arms placePhysicalIndex even when still in Illuminate mode.
+ */
+function selectFoundLedFromList(led) {
+  if (!led) return;
+  clearPendingMove();
+  state.placePhysicalIndex = led.physicalIndex;
+  setSelectedLed(led.physicalIndex);
+  if (isMoveInteractMode()) {
+    armLedForMove(led.physicalIndex);
+    return;
+  }
+  // Illuminate for feedback, but keep the LED armed so ←↑↓→ can move it
+  illuminateSingleLed(led, [0, 255, 136], false);
+  state.placePhysicalIndex = led.physicalIndex;
+  if (els.interactModeHint) {
+    els.interactModeHint.textContent = `LED #${led.physicalIndex} selected — press ←↑↓→ to nudge on the grid (enters Move mode), or switch to Move to tap a new spot.`;
+  }
+  if (els.matrixHoverInfo) {
+    els.matrixHoverInfo.textContent = `Selected LED #${led.physicalIndex} from Found list — use arrow keys to nudge`;
+  }
+}
+
+/**
+ * Nudge the selected/armed LED by whole grid cells via arrow keys.
+ * Works for Found-list selections and Move-mode arms; auto-enters Move mode.
+ */
+function nudgeArmedLedByCells(dx, dy) {
+  const phys = state.placePhysicalIndex ?? state.litPhysicalIndex;
+  if (phys == null) {
+    toast('Select an LED in the Found list (or tap one in Move mode) first.', 'info', 2200);
+    return false;
+  }
+
+  // Found-list selections should be arrow-movable even if Illuminate was active
+  if (!isMoveInteractMode()) {
+    setPreviewInteractMode('move', { silent: true });
+  }
+  state.placePhysicalIndex = phys;
+  state.manualPlaceMode = true;
+  setSelectedLed(phys);
+  updateManualPlaceBanner();
+
+  if (!state.builtMap?.ledmap) {
+    rebuildMapAndRender();
+  }
+  const cell = findMatrixCellForLed(phys);
+  if (!cell) {
+    toast(`Could not locate LED #${phys} on the grid.`, 'warn');
+    return false;
+  }
+  const width = state.builtMap.ledmap.width;
+  const height = state.builtMap.ledmap.height;
+  const col = Math.max(0, Math.min(width - 1, cell.col + dx));
+  const row = Math.max(0, Math.min(height - 1, cell.row + dy));
+  if (col === cell.col && row === cell.row) return true;
+
+  const norm = matrixCellToCameraNorm(col, row);
+  applyManualPlacement(phys, norm.x, norm.y, { advance: false });
+  // Keep armed after nudge so further arrows keep working
+  state.placePhysicalIndex = phys;
+  state.manualPlaceMode = true;
+  if (els.matrixHoverInfo) {
+    els.matrixHoverInfo.textContent = `Moved LED #${phys} → cell (${col}, ${row})`;
+  }
+  updateInteractModeUI();
+  return true;
 }
 
 function armUnfoundForPlacement(led, cursorIdx = null) {
@@ -3140,6 +3350,7 @@ function renderReviewTab() {
   rebuildMapAndRender();
   renderMergePanelAdjustUI();
   refreshDeployTargetSelect();
+  updateInteractModeUI();
   updateSnapshotStatusUI();
 }
 
@@ -3241,16 +3452,16 @@ function renderFoundList(found) {
         <span class="muted mono small">${metaBits}</span>
       </div>
       <div class="btn-group">
-        <button type="button" class="btn btn-ghost btn-xs" data-action="reposition" title="Ask to confirm, then retap Camera View">Move</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reposition" title="Arm this LED in Move mode (tap destination or use arrow keys)">Move</button>
         <button type="button" class="btn btn-ghost btn-xs" data-action="exclude" title="Exclude from ledmap.json">Exclude</button>
       </div>
     `;
 
     row.querySelector('.found-row-main').addEventListener('click', () => {
-      illuminateSingleLed(led, [0, 255, 136], false);
+      selectFoundLedFromList(led);
     });
     row.querySelector('[data-action="reposition"]').addEventListener('click', () => {
-      requestMoveConfirm(led.physicalIndex);
+      armLedForMove(led.physicalIndex);
     });
     row.querySelector('[data-action="exclude"]').addEventListener('click', () => {
       led.found = false;
@@ -4759,13 +4970,14 @@ els.btnSaveScan.addEventListener('click', () => saveCurrentScanSession());
 els.btnDownloadSnapshot.addEventListener('click', downloadCurrentSnapshot);
 els.btnReviewRestore.addEventListener('click', restoreWledNow);
 els.btnManualPlace.addEventListener('click', () => {
-  if (state.manualPlaceMode) {
+  if (state.manualPlaceMode && isMoveInteractMode() && state.placePhysicalIndex != null) {
     exitManualPlaceMode();
     return;
   }
   const unfound = getUnfoundLeds();
   if (unfound.length === 0) {
-    toast('No unfound LEDs left to place.', 'ok');
+    setPreviewInteractMode('move');
+    toast('Move mode on — tap a mapped LED to relocate it.', 'info', 2800);
     return;
   }
   let seed = unfound.find((u) => u.physicalIndex === state.litPhysicalIndex) || unfound[0];
@@ -4775,6 +4987,8 @@ els.btnManualPlace.addEventListener('click', () => {
   pulseUnmappedLedWhite(seed, { withNeighbors: true });
 });
 els.btnCancelManualPlace.addEventListener('click', () => exitManualPlaceMode());
+els.btnInteractIlluminate?.addEventListener('click', () => setPreviewInteractMode('illuminate'));
+els.btnInteractMove?.addEventListener('click', () => setPreviewInteractMode('move'));
 els.showSurroundingCheckbox?.addEventListener('change', () => {
   state.showSurroundingWhilePlacing = Boolean(els.showSurroundingCheckbox.checked);
   renderReviewCanvas();
@@ -4826,11 +5040,24 @@ window.addEventListener('resize', () => {
 });
 els.btnShowSnapshot.addEventListener('click', () => setReviewPreviewMode('snapshot'));
 
-// Matrix interactive hover & click-to-illuminate
+// Matrix interactive hover & click (Illuminate vs Move)
 els.matrixCanvas.addEventListener('pointermove', (e) => {
   if (!state.builtMap) return;
   const hit = hitTestMatrixCell(els.matrixCanvas, e.clientX, e.clientY, state.builtMap);
   if (!hit) return;
+  if (isMoveInteractMode()) {
+    if (state.placePhysicalIndex != null) {
+      els.matrixHoverInfo.textContent =
+        hit.physicalIndex >= 0
+          ? `Move LED #${state.placePhysicalIndex} → cell (${hit.col}, ${hit.row}) (currently #${hit.physicalIndex}) · ←↑↓→ also nudge`
+          : `Move LED #${state.placePhysicalIndex} → empty cell (${hit.col}, ${hit.row}) · ←↑↓→ also nudge`;
+    } else if (hit.physicalIndex >= 0) {
+      els.matrixHoverInfo.textContent = `Cell (${hit.col}, ${hit.row}) → LED #${hit.physicalIndex} (click to select for Move)`;
+    } else {
+      els.matrixHoverInfo.textContent = `Cell (${hit.col}, ${hit.row}) → empty — select an LED first`;
+    }
+    return;
+  }
   if (hit.physicalIndex >= 0) {
     els.matrixHoverInfo.textContent = `Cell (${hit.col}, ${hit.row}) → Physical LED #${hit.physicalIndex} (click to illuminate)`;
   } else {
@@ -4841,17 +5068,33 @@ els.matrixCanvas.addEventListener('pointermove', (e) => {
 els.matrixCanvas.addEventListener('click', (e) => {
   if (!state.builtMap) return;
   const hit = hitTestMatrixCell(els.matrixCanvas, e.clientX, e.clientY, state.builtMap);
-  if (!hit || hit.physicalIndex < 0) return;
-  const rec = state.scanResults.find((r) => r.physicalIndex === hit.physicalIndex);
-  if (rec) {
-    illuminateSingleLed(rec, [56, 189, 248], false);
+  if (!hit) return;
+
+  if (isMoveInteractMode()) {
+    if (state.placePhysicalIndex != null) {
+      const norm = matrixCellToCameraNorm(hit.col, hit.row);
+      applyManualPlacement(state.placePhysicalIndex, norm.x, norm.y, { advance: false });
+      els.matrixHoverInfo.textContent = `Moved LED #${state.placePhysicalIndex} → (${hit.col}, ${hit.row})`;
+      updateInteractModeUI();
+      return;
+    }
+    if (hit.physicalIndex >= 0) {
+      armLedForMove(hit.physicalIndex);
+      return;
+    }
+    toast('Select an LED first, then tap the destination cell.', 'info');
+    return;
   }
+
+  if (hit.physicalIndex < 0) return;
+  const rec = state.scanResults.find((r) => r.physicalIndex === hit.physicalIndex);
+  if (rec) illuminateSingleLed(rec, [56, 189, 248], false);
 });
 
-// Camera View: place only after an LED is armed (unfound chip or Confirm Move)
+// Camera View: Illuminate lights LEDs; Move relocates the armed LED
 els.snapshotCanvas.addEventListener('pointermove', (e) => {
   if (state.reviewPreviewMode !== 'snapshot') return;
-  if (!state.manualPlaceMode) return;
+  if (!isMoveInteractMode() || !state.manualPlaceMode) return;
   state.placeCursorNorm = clientToNormalizedSnapshot(
     els.snapshotCanvas,
     e.clientX,
@@ -4861,7 +5104,7 @@ els.snapshotCanvas.addEventListener('pointermove', (e) => {
   renderReviewCanvas();
 
   if (state.placePhysicalIndex != null) {
-    els.matrixHoverInfo.textContent = `Tap to place LED #${state.placePhysicalIndex}`;
+    els.matrixHoverInfo.textContent = `Tap to place LED #${state.placePhysicalIndex} (or use ←↑↓→ on the grid)`;
   }
 });
 
@@ -4879,50 +5122,72 @@ els.snapshotCanvas.addEventListener('pointerdown', (e) => {
     hitRadius
   );
 
-  // Waiting for Confirm Move — tapping another mapped LED switches the pending selection
-  if (state.pendingMovePhysicalIndex != null) {
+  if (isMoveInteractMode()) {
+    if (state.placePhysicalIndex != null) {
+      const norm = clientToNormalizedSnapshot(
+        els.snapshotCanvas,
+        e.clientX,
+        e.clientY,
+        state.snapshotImage
+      );
+      if (!norm) {
+        toast('Tap inside the camera image area.', 'info');
+        return;
+      }
+      const wasUnfound = getUnfoundLeds().some((u) => u.physicalIndex === state.placePhysicalIndex);
+      applyManualPlacement(state.placePhysicalIndex, norm.x, norm.y, { advance: wasUnfound });
+      updateInteractModeUI();
+      return;
+    }
     if (hit) {
-      requestMoveConfirm(hit.physicalIndex);
-    } else {
-      toast(`Confirm Move for LED #${state.pendingMovePhysicalIndex} first, then tap the new spot.`, 'info');
+      armLedForMove(hit.physicalIndex, { preferSnapshot: true });
+      return;
     }
+    toast('Tap a mapped LED to select it for Move.', 'info');
     return;
   }
 
-  // Armed place mode: only the confirmed LED can be placed; taps never grab a neighbor
-  if (state.manualPlaceMode) {
-    const targetIdx = state.placePhysicalIndex;
-    if (targetIdx == null) {
-      toast('Select an unfound LED chip first.', 'info');
-      return;
-    }
-    const norm = clientToNormalizedSnapshot(
-      els.snapshotCanvas,
-      e.clientX,
-      e.clientY,
-      state.snapshotImage
-    );
-    if (!norm) {
-      toast('Tap inside the camera image area.', 'info');
-      return;
-    }
-    applyManualPlacement(targetIdx, norm.x, norm.y, { advance: true });
-    return;
-  }
-
-  // Idle Camera View: tap a mapped LED to start Confirm → retap flow (no free drag)
+  // Illuminate mode on Camera View
   if (hit) {
-    requestMoveConfirm(hit.physicalIndex);
+    const rec = state.scanResults.find((r) => r.physicalIndex === hit.physicalIndex);
+    if (rec) illuminateSingleLed(rec, [56, 189, 248], false);
   }
 });
 
 document.addEventListener('keydown', (e) => {
+  // Arrow-key nudge in Move mode (ignore when typing in inputs)
+  const tag = (e.target && e.target.tagName) || '';
+  const typing =
+    tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable;
+
+  if (
+    !typing &&
+    state.activeTab === 'review' &&
+    (isMoveInteractMode() || state.placePhysicalIndex != null || state.litPhysicalIndex != null)
+  ) {
+    const arrow = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    }[e.key];
+    if (arrow) {
+      e.preventDefault();
+      nudgeArmedLedByCells(arrow[0], arrow[1]);
+      return;
+    }
+  }
+
   if (e.key !== 'Escape') return;
   if (state.pendingMovePhysicalIndex != null) {
     clearPendingMove();
     updateManualPlaceBanner();
     renderReviewCanvas();
     toast('Move cancelled.', 'info');
+    return;
+  }
+  if (state.placePhysicalIndex != null && isMoveInteractMode()) {
+    exitManualPlaceMode();
     return;
   }
   if (state.manualPlaceMode) {
